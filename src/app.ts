@@ -34,6 +34,7 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
   const issuer = new URL(cfg.publicUrl);
+  const apps = new Set(cfg.allowedRedirectUris.map((u) => new URL(u).origin)); // their servers may name themselves on MCP calls
   const traffic = minuteLimit(600), forms = minuteLimit(60);
   app.use((req, res, next) => {
     const form = /^\/(approve|credentials|google\/callback)\/?$/i.test(req.path);
@@ -42,7 +43,7 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
     if ((form ? forms : traffic)(source)) { res.status(429).json({ error: "rate_limited" }); return; }
     const { host, origin } = req.headers;
     if (host !== issuer.host && !localRequest({ host })) { res.status(403).end(); return; }
-    if ((form || req.path.endsWith("/mcp")) && origin !== undefined && origin !== issuer.origin) { res.status(403).end(); return; }
+    if ((form || req.path.endsWith("/mcp")) && origin !== undefined && origin !== issuer.origin && (form || !apps.has(origin))) { res.status(403).end(); return; }
     next();
   });
   app.get("/healthz", (_req, res) => { res.json({ ok: true }); });

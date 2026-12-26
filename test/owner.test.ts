@@ -150,7 +150,7 @@ test("clients nobody approved are forgotten after a day; approved ones stay", as
   assert.ok(store.getClient(stay.client.client_id)); assert.equal(store.getClient(go.client.client_id), undefined);
 });
 
-test("a refresh token used twice ends that sign-in immediately", async () => {
+test("a refresh token used twice ends that sign-in, after ten seconds of grace for apps that double-send", async () => {
   const s = await start();
   const code = new URL((await form("/approve", { id: idIn(s.html), key: ownerKey, decision: "approve" })).headers.get("location")!).searchParams.get("code")!;
   const get = async (f: Record<string, string>) => { const r = await form("/token", { client_id: s.client.client_id, ...f }); return { status: r.status, ...((await r.json()) as { access_token: string; refresh_token: string }) }; };
@@ -158,7 +158,11 @@ test("a refresh token used twice ends that sign-in immediately", async () => {
   const second = await get({ grant_type: "refresh_token", refresh_token: first.refresh_token, resource: `${base}/one/mcp` });
   assert.equal(second.status, 200);
   assert.equal((await list("one", second.access_token)).status, 200);
-  assert.equal((await get({ grant_type: "refresh_token", refresh_token: first.refresh_token })).status, 400);
+  const again = () => get({ grant_type: "refresh_token", refresh_token: first.refresh_token });
+  assert.equal((await again()).status, 400);
+  assert.equal((await list("one", second.access_token)).status, 200, "a quick repeat is only refused");
+  store.db.exec("UPDATE tokens SET json = json_set(json, '$.spentAt', json_extract(json, '$.spentAt') - 11) WHERE kind='spent'");
+  assert.equal((await again()).status, 400);
   assert.equal((await list("one", second.access_token)).status, 401);
   assert.equal((await get({ grant_type: "refresh_token", refresh_token: second.refresh_token })).status, 400);
 });
@@ -192,6 +196,24 @@ test("five wrong keys end the request and pending and unapproved row counts are 
   assert.equal(count("pending"), MAX_PENDING);
   store.db.exec("DELETE FROM pending");
   assert.equal(statSync(join(dir, "data", "gateway.db")).mode & 0o077, 0);
+});
+
+test("an app that asks for extra scopes gets mcp only", async () => {
+  const client = (await (await register([CB])).json()) as { client_id: string }, verifier = randomBytes(32).toString("base64url");
+  const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", scope: "mcp offline_access", resource: `${base}/one/mcp` });
+  const html = await (await fetch(`${base}/authorize?${q}`, { redirect: "manual" })).text();
+  const code = new URL((await form("/approve", { id: idIn(html), key: ownerKey, decision: "approve" })).headers.get("location")!).searchParams.get("code")!;
+  const t = (await (await form("/token", { grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier, redirect_uri: CB })).json()) as { scope: string };
+  assert.equal(t.scope, "mcp");
+});
+
+test("MCP calls may come from an allowed app's origin; forms only from the gateway's own", async () => {
+  const token = newDeviceToken(store, "origins", "one", 1);
+  const call = async (origin: string) => (await fetch(`${base}/one/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}`, origin }, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' })).status;
+  const post = async (origin: string) => (await fetch(`${base}/approve`, { method: "POST", headers: { origin }, body: new URLSearchParams({ id: "x" }) })).status;
+  assert.deepEqual([await call("https://chatgpt.com"), await call(base), await call("https://evil.test"), await call("null")], [200, 200, 403, 403]);
+  assert.deepEqual([await post(base), await post("https://chatgpt.com"), await post("null")], [400, 403, 403]);
+  store.deleteStatic("device:origins");
 });
 
 test("owner consent shows the full callback, MCP address and scope", async () => {

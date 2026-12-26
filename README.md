@@ -33,7 +33,7 @@ Before going online, this fork was checked against the published advisories of m
 - Requests are forwarded as the gateway parsed them, so a doubled key can't show the tool policy one name and the MCP another.
 - An MCP that answers with a redirect is refused, so its `headers` go nowhere else.
 - Revoking a token ends its open streams within seconds. Expiry also closes streams.
-- Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in immediately. Send only one refresh at a time.
+- Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in, with ten seconds of grace for apps that double-send.
 - Unapproved registrations and sign-ins are capped, and five wrong owner keys end a request.
 
 Both sign-in modes ask for approval of the client, callback and MCP address. Google mode needs a short-lived browser cookie for the return trip. The gateway supports the `mcp` scope. Before publishing, set `publicUrl` to the canonical HTTPS origin of the tunnel without a trailing slash. Keep the listener on loopback behind exactly one HTTP proxy.

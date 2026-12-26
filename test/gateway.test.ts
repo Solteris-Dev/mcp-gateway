@@ -174,7 +174,7 @@ test("refresh rotates: the old refresh token stops working", async () => {
   const read = () => rpc("timeline", n.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
   assert.equal((await read()).status, 200);
   assert.equal((await refresh(t.refresh_token)).status, 400);
-  assert.equal((await read()).status, 401);
+  assert.equal((await read()).status, 200); // within the grace; owner.test.ts covers what follows it
 });
 
 test("a Google account that is not on the allowlist is refused and logged", async () => {

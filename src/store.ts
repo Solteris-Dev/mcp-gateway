@@ -10,7 +10,7 @@ const now = () => Math.floor(Date.now() / 1000);
 
 export interface Pending { id: string; clientId: string; redirectUri: string; codeChallenge: string; state?: string; scopes: string[]; resource: string; nonce: string; expiresAt: number; email?: string; awaitingApproval?: boolean; browser?: string; tries?: number }
 export interface Code { clientId: string; redirectUri: string; codeChallenge: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string }
-export interface TokenRow { kind: "access" | "refresh" | "static" | "spent"; clientId: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string; grantId?: string }
+export interface TokenRow { kind: "access" | "refresh" | "static" | "spent"; clientId: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string; grantId?: string; spentAt?: number }
 
 export class Store {
   db: DatabaseSync;
@@ -110,7 +110,7 @@ export class Store {
     catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
   /** A used refresh token is remembered until it would have expired, so a second use can be recognised. */
-  spendRefresh(token: string, t: TokenRow) { this.db.prepare("UPDATE tokens SET kind='spent', json=? WHERE hash=?").run(JSON.stringify({ ...t, kind: "spent" }), sha256(token)); }
+  spendRefresh(token: string, t: TokenRow) { this.db.prepare("UPDATE tokens SET kind='spent', json=? WHERE hash=?").run(JSON.stringify({ ...t, kind: "spent", spentAt: now() }), sha256(token)); }
   deleteToken(token: string) { this.db.prepare("DELETE FROM tokens WHERE hash=?").run(sha256(token)); }
   /** An upstream was removed: end every sign-in that could reach it, and delete the credentials stored for them. */
   revokeResource(resource: string) {

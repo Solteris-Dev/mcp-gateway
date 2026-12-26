@@ -3,7 +3,7 @@ import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprot
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidTargetError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { redirectAllowed, type Config } from "./config.js";
 import { STATIC_PREFIX, staticResource, verifyOwnerKey } from "./owner.js";
 import { Registry } from "./registry.js";
@@ -42,7 +42,7 @@ export class GatewayProvider implements OAuthServerProvider {
     const resource = params.resource?.href;
     if (!resource || !this.knownResources().has(resource)) throw new InvalidTargetError("resource must be one of this gateway's MCP endpoints");
     if (!/^[A-Za-z0-9_-]{43}$/.test(params.codeChallenge)) throw new InvalidRequestError("Expected an S256 challenge");
-    if (params.scopes?.some((s) => s !== "mcp")) throw new InvalidScopeError("Only mcp is supported");
+    // Apps often ask for more (offline_access, say). They get mcp only, and the token reply tells them so.
     this.approvalPage(res, { clientId: client.client_id, redirectUri: params.redirectUri, codeChallenge: params.codeChallenge, state: params.state, scopes: ["mcp"], resource, nonce: randomToken(16), expiresAt: nowSec() + 600 }, client.client_name);
   }
 
@@ -177,7 +177,9 @@ export class GatewayProvider implements OAuthServerProvider {
       const t = this.store.getToken(refreshToken, "refresh");
       if (!t) {
         const spent = this.store.getToken(refreshToken, "spent");
-        if (spent && spent.clientId === client.client_id) {
+        // A copy is in someone else's hands, so end the whole sign-in. Some apps honestly send the same refresh twice
+        // at once, so within ten seconds the repeat is only refused.
+        if (spent && spent.clientId === client.client_id && nowSec() - (spent.spentAt ?? 0) > 10) {
           this.store.revokeGrant(spent);
           this.audit({ event: "refresh_reused", client_id: spent.clientId, resource: spent.resource });
         }
@@ -185,9 +187,8 @@ export class GatewayProvider implements OAuthServerProvider {
       }
       if (t.clientId !== client.client_id || !this.knownResources().has(t.resource)) return undefined;
       if (resource && resource.href !== t.resource) throw new InvalidTargetError("resource mismatch");
-      if (scopes?.some((s) => !t.scopes.includes(s))) throw new InvalidScopeError("Scope exceeds the original grant");
       this.store.spendRefresh(refreshToken, t);
-      return this.issue(client.client_id, scopes?.length ? scopes : t.scopes, t.resource, t.email, t.credId, t.grantId);
+      return this.issue(client.client_id, t.scopes, t.resource, t.email, t.credId, t.grantId);
     });
     if (!tokens) throw new InvalidGrantError("invalid or expired refresh token");
     return tokens;
