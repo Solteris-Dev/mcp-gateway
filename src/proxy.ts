@@ -10,7 +10,7 @@ const FORWARD_RES = ["content-type", "mcp-session-id", "cache-control"];
 
 export interface ProxyDeps {
   name: string; upstream: UpstreamConfig; resource: string; metadataUrl: string; publicAuthServer: string;
-  verifier: OAuthTokenVerifier; getCredentials: (credId: string | undefined) => string | undefined; audit: (e: Record<string, unknown>) => void; fetchImpl?: typeof fetch;
+  verifier: OAuthTokenVerifier; getCredentials: (credId: string | undefined) => string | undefined; audit: (e: Record<string, unknown>) => void; fetchImpl?: typeof fetch; recheckMs?: number;
 }
 
 /** Remove tools the policy hides from a tools/list result, in a JSON body or an SSE stream. */
@@ -23,6 +23,16 @@ export function filterToolList(body: string, contentType: string, ids: Set<unkno
     }).join("\n");
   }
   try { const m = JSON.parse(body); return JSON.stringify(Array.isArray(m) ? m.map(filt) : filt(m)); } catch { return body; }
+}
+
+/**
+ * The message as this gateway understood it, written out again. Forwarding the original bytes would let a repeated
+ * key ("name" twice) mean one tool to the policy here and another to the upstream's parser. Numbers keep their digits.
+ */
+export function canonical(raw: string): string {
+  const { rawJSON } = JSON as unknown as { rawJSON: (s: string) => unknown };
+  const reviver = (_k: string, v: unknown, ctx: { source: string }) => (typeof v === "number" ? rawJSON(ctx.source) : v);
+  return JSON.stringify(JSON.parse(raw, reviver as never));
 }
 
 export function upstreamRouter(d: ProxyDeps): Router {
@@ -43,11 +53,13 @@ export function upstreamRouter(d: ProxyDeps): Router {
       const email = String(req.auth?.extra?.email ?? "?");
       if (limited(email)) { res.status(429).json({ error: "rate_limited" }); return; }
       const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      let msgs: Msg[] = [];
+      let msgs: Msg[] = [], body: string | undefined;
       if (req.method === "POST" && raw.length) {
-        try { const p = JSON.parse(raw.toString("utf8")); msgs = Array.isArray(p) ? p : [p]; }
+        try { const p = JSON.parse(raw.toString("utf8")); msgs = Array.isArray(p) ? p : [p]; body = canonical(raw.toString("utf8")); }
         catch { res.status(400).json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
       }
+      // A name that is not a string could slip past the patterns and still be read as one upstream.
+      if (msgs.some((m) => !m || typeof m !== "object" || (m.method === "tools/call" && typeof m.params?.name !== "string"))) { res.status(400).json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } }); return; }
       const calls = msgs.filter((m) => m.method === "tools/call").map((m) => m.params?.name ?? "");
       const denied = msgs.find((m) => m.method === "tools/call" && !allowed(m.params?.name ?? ""));
       d.audit({ event: "mcp", upstream: d.name, email, http: req.method, methods: msgs.map((m) => m.method), tools: calls, denied: denied?.params?.name });
@@ -62,11 +74,17 @@ export function upstreamRouter(d: ProxyDeps): Router {
       }
       for (const h of FORWARD_REQ) { const v = req.header(h); if (v) headers[h] = v; }
       const ac = new AbortController();
-      res.on("close", () => ac.abort());
+      // A stream can outlive its token. Expiry lets a running call finish; a revoked token ends it.
+      const token = req.auth!.token, expires = req.auth!.expiresAt!;
+      const recheck = setInterval(() => { if (Date.now() / 1000 < expires) d.verifier.verifyAccessToken(token).catch(() => { ac.abort(); res.destroy(); }); }, d.recheckMs ?? 5000);
+      recheck.unref();
+      res.on("close", () => { clearInterval(recheck); ac.abort(); });
       let up: Response | globalThis.Response;
-      try { up = await doFetch(d.upstream.url, { method: req.method, headers, body: req.method === "POST" ? new Uint8Array(raw) : undefined, signal: ac.signal }) as globalThis.Response; }
+      try { up = await doFetch(d.upstream.url, { method: req.method, headers, body: req.method === "POST" ? body ?? "" : undefined, signal: ac.signal, redirect: "manual" }) as globalThis.Response; }
       catch { if (!res.headersSent) res.status(502).json({ error: "upstream_unreachable" }); return; }
       const u = up as globalThis.Response;
+      // Following a redirect would carry the upstream's own headers to an address the config never allowed.
+      if (u.status >= 300 && u.status < 400) { await u.body?.cancel(); res.status(502).json({ error: "upstream_redirected" }); return; }
       res.status(u.status);
       for (const h of FORWARD_RES) { const v = u.headers.get(h); if (v) res.setHeader(h, v); }
       if (!u.body) { res.end(); return; }

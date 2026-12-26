@@ -1,15 +1,16 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
-import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 export const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
+export const MAX_UNAPPROVED = 200, MAX_PENDING = 500;
 const now = () => Math.floor(Date.now() / 1000);
 
-export interface Pending { id: string; clientId: string; redirectUri: string; codeChallenge: string; state?: string; scopes: string[]; resource: string; nonce: string; expiresAt: number; email?: string; awaitingOwner?: boolean }
+export interface Pending { id: string; clientId: string; redirectUri: string; codeChallenge: string; state?: string; scopes: string[]; resource: string; nonce: string; expiresAt: number; email?: string; awaitingOwner?: boolean; tries?: number }
 export interface Code { clientId: string; redirectUri: string; codeChallenge: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string }
-export interface TokenRow { kind: "access" | "refresh" | "static"; clientId: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string }
+export interface TokenRow { kind: "access" | "refresh" | "static" | "spent"; clientId: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string; spentAt?: number }
 
 export class Store {
   db: DatabaseSync;
@@ -17,6 +18,7 @@ export class Store {
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(dir, "gateway.db"));
+    chmodSync(join(dir, "gateway.db"), 0o600);
     const keyPath = join(dir, "secret.key");
     if (!existsSync(keyPath)) writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
     this.key = readFileSync(keyPath);
@@ -66,14 +68,21 @@ export class Store {
     return r ? JSON.parse(r.json) : undefined;
   }
   getClient(id: string) { const r = this.db.prepare("SELECT json FROM clients WHERE id=?").get(id) as { json: string } | undefined; return r ? JSON.parse(r.json) : undefined; }
-  putClient(id: string, c: unknown) { this.db.prepare("INSERT OR REPLACE INTO clients VALUES (?,?,?)").run(id, JSON.stringify(c), now()); }
+  /** Registration is open to anyone, so only the newest unapproved clients are kept. */
+  putClient(id: string, c: unknown) {
+    this.db.prepare("INSERT OR REPLACE INTO clients VALUES (?,?,?)").run(id, JSON.stringify(c), now());
+    this.db.prepare("DELETE FROM clients WHERE id NOT IN (SELECT id FROM approved_clients) AND rowid NOT IN (SELECT rowid FROM clients WHERE id NOT IN (SELECT id FROM approved_clients) ORDER BY rowid DESC LIMIT ?)").run(MAX_UNAPPROVED);
+  }
   approveClient(id: string) { this.db.prepare("INSERT OR IGNORE INTO approved_clients VALUES (?)").run(id); }
   getSetting(name: string): string | undefined { return (this.db.prepare("SELECT value FROM settings WHERE name=?").get(name) as { value: string } | undefined)?.value; }
   putSetting(name: string, value: string) { this.db.prepare("INSERT OR REPLACE INTO settings VALUES (?,?)").run(name, value); }
   /** Device tokens, newest last. Only their hashes are stored, so they are listed by label. */
   staticTokens(): TokenRow[] { return (this.db.prepare("SELECT json FROM tokens WHERE kind='static' AND expires>=? ORDER BY rowid").all(now()) as { json: string }[]).map((r) => JSON.parse(r.json)); }
   deleteStatic(clientId: string): number { return Number(this.db.prepare("DELETE FROM tokens WHERE kind='static' AND client_id=?").run(clientId).changes); }
-  putPending(p: Pending) { this.db.prepare("INSERT INTO pending VALUES (?,?,?)").run(p.id, JSON.stringify(p), p.expiresAt); }
+  putPending(p: Pending) {
+    this.db.prepare("INSERT INTO pending VALUES (?,?,?)").run(p.id, JSON.stringify(p), p.expiresAt);
+    this.db.prepare("DELETE FROM pending WHERE rowid NOT IN (SELECT rowid FROM pending ORDER BY rowid DESC LIMIT ?)").run(MAX_PENDING);
+  }
   takePending(id: string): Pending | undefined {
     const r = this.db.prepare("SELECT json FROM pending WHERE id=? AND expires>=?").get(id, now()) as { json: string } | undefined;
     this.db.prepare("DELETE FROM pending WHERE id=?").run(id);
@@ -90,6 +99,10 @@ export class Store {
     const r = this.db.prepare("SELECT json FROM tokens WHERE hash=? AND kind=? AND expires>=?").get(sha256(token), kind, now()) as { json: string } | undefined;
     return r ? JSON.parse(r.json) : undefined;
   }
+  /** Disconnecting an app from one MCP: its access and refresh tokens end together. */
+  revokeGrant(clientId: string, resource: string) { this.db.prepare("DELETE FROM tokens WHERE client_id=? AND json_extract(json,'$.resource')=?").run(clientId, resource); }
+  /** A used refresh token is remembered until it would have expired, so a second use can be recognised. */
+  spendRefresh(token: string, t: TokenRow) { this.db.prepare("UPDATE tokens SET kind='spent', json=? WHERE hash=?").run(JSON.stringify({ ...t, kind: "spent", spentAt: now() }), sha256(token)); }
   deleteToken(token: string) { this.db.prepare("DELETE FROM tokens WHERE hash=?").run(sha256(token)); }
   /** An upstream was removed: end every sign-in that could reach it, and delete the credentials stored for them. */
   revokeResource(resource: string) {

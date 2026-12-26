@@ -27,7 +27,7 @@ export class GatewayProvider implements OAuthServerProvider {
         const client = c as OAuthClientInformationFull; // the SDK handler assigns client_id before calling
         const uris = (client.redirect_uris ?? []).map(String);
         if (!uris.length || !uris.every((u) => redirectAllowed(this.cfg.allowedRedirectUris, u))) {
-          this.audit({ event: "register_refused", redirect_uris: uris });
+          this.audit({ event: "register_refused", redirect_uris: uris.slice(0, 5).map((u) => u.slice(0, 200)) });
           throw new InvalidClientMetadataError("redirect_uris must be callback URLs this gateway allows (allowedRedirectUris in its config)");
         }
         this.store.putClient(client.client_id, client);
@@ -60,7 +60,7 @@ export class GatewayProvider implements OAuthServerProvider {
   handleApproval = (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const pending = typeof body.id === "string" ? this.store.takePending(body.id) : undefined;
-    if (!pending?.awaitingOwner) { this.audit({ event: "login_refused", reason: "expired" }); return this.page(res, msgHtml("This request expired. Start again from the app."), 400); }
+    if (!pending?.awaitingOwner) return this.page(res, msgHtml("This request expired. Start again from the app."), 400);
     if (body.decision !== "approve") {
       this.audit({ event: "login_refused", reason: "declined", client_id: pending.clientId });
       const u = new URL(pending.redirectUri); u.searchParams.set("error", "access_denied"); if (pending.state) u.searchParams.set("state", pending.state);
@@ -68,7 +68,9 @@ export class GatewayProvider implements OAuthServerProvider {
     }
     if (!verifyOwnerKey(this.store, body.key)) {
       this.audit({ event: "login_refused", reason: "wrong owner key", client_id: pending.clientId });
-      return this.approvalPage(res, pending, this.store.getClient(pending.clientId)?.client_name, "That key is not right.");
+      const tries = (pending.tries ?? 0) + 1;
+      if (tries >= 5) return this.page(res, msgHtml("Too many wrong keys. Start again from the app."), 403);
+      return this.approvalPage(res, { ...pending, tries }, this.store.getClient(pending.clientId)?.client_name, "That key is not right.");
     }
     this.afterLogin(res, { ...pending, awaitingOwner: undefined }, "owner");
   };
@@ -130,7 +132,7 @@ export class GatewayProvider implements OAuthServerProvider {
     const body = (req.body ?? {}) as Record<string, string>;
     const pending = this.store.takePending(String(body.id ?? ""));
     const up = pending && this.upstreamFor(pending.resource);
-    if (!pending || !pending.email || !up?.credentials) { this.audit({ event: "credentials_refused" }); return this.page(res, msgHtml("This sign-in expired. Start again from the app."), 400); }
+    if (!pending || !pending.email || !up?.credentials) return this.page(res, msgHtml("This sign-in expired. Start again from the app."), 400);
     const values: Record<string, string> = {};
     for (const f of up.credentials.fields) { const v = String(body[f.name] ?? "").trim(); if (!v || v.length > 512) { this.store.putPending({ ...pending, expiresAt: nowSec() + 600 }); return this.page(res, formHtml(pending.id, up.title ?? "this service", up.credentials, `Please fill in ${f.label}.`), 400, pending.redirectUri); } values[f.name] = v; }
     const credId = randomToken(16);
@@ -161,9 +163,17 @@ export class GatewayProvider implements OAuthServerProvider {
 
   async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
     const t = this.store.getToken(refreshToken, "refresh");
+    const spent = t ? undefined : this.store.getToken(refreshToken, "spent");
+    // Used twice: a copy is in someone else's hands, so end the whole sign-in. Some apps honestly send the same
+    // refresh twice at once, so within a minute it is only refused.
+    if (spent && spent.clientId === client.client_id && nowSec() - spent.spentAt! > 60) {
+      if (spent.credId) this.store.revokeCred(spent.credId);
+      this.store.revokeGrant(spent.clientId, spent.resource);
+      this.audit({ event: "refresh_reused", client_id: spent.clientId, resource: spent.resource });
+    }
     if (!t || t.clientId !== client.client_id || !this.knownResources().has(t.resource)) throw new InvalidGrantError("invalid or expired refresh token");
     if (resource && resource.href !== t.resource) throw new InvalidTargetError("resource mismatch");
-    this.store.deleteToken(refreshToken); // rotate: the old refresh token dies here
+    this.store.spendRefresh(refreshToken, t); // rotate: the old refresh token dies here
     return this.issue(client.client_id, scopes?.length ? scopes.filter((s) => t.scopes.includes(s)) : t.scopes, t.resource, t.email, t.credId);
   }
 
@@ -179,10 +189,12 @@ export class GatewayProvider implements OAuthServerProvider {
     return { token, clientId: t.clientId, scopes: t.scopes, expiresAt: t.expiresAt, resource: new URL(t.resource), extra: { email: t.email, credId: t.credId } };
   }
 
-  async revokeToken(_client: OAuthClientInformationFull, req: { token: string }): Promise<void> {
+  async revokeToken(client: OAuthClientInformationFull, req: { token: string }): Promise<void> {
     const t = this.store.findToken(req.token);
-    if (t?.credId) this.store.revokeCred(t.credId); else this.store.deleteToken(req.token);
-    this.audit({ event: "revoke", credentials: Boolean(t?.credId) });
+    if (!t || t.clientId !== client.client_id) return;
+    if (t.credId) this.store.revokeCred(t.credId);
+    this.store.revokeGrant(t.clientId, t.resource);
+    this.audit({ event: "revoke", credentials: Boolean(t.credId) });
   }
 
   credentialsFor(credId: string | undefined): string | undefined { return credId ? this.store.getSecret(credId) : undefined; }

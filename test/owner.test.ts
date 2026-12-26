@@ -4,14 +4,14 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseConfig, redirectAllowed, DEFAULT_REDIRECTS } from "../src/config.js";
 import { buildApp } from "../src/app.js";
 import { newDeviceToken, newOwnerKey, STATIC_PREFIX } from "../src/owner.js";
-import { sha256, type Store } from "../src/store.js";
+import { MAX_PENDING, MAX_UNAPPROVED, sha256, type Store } from "../src/store.js";
 import { freePort } from "./host.js";
 
 const CB = "https://chatgpt.com/connector/oauth/abc_123";
@@ -148,6 +148,51 @@ test("clients nobody approved are forgotten after a day; approved ones stay", as
   store.db.exec("UPDATE clients SET created = created - 90000");
   store.sweep();
   assert.ok(store.getClient(stay.client.client_id)); assert.equal(store.getClient(go.client.client_id), undefined);
+});
+
+test("a refresh token used twice ends that sign-in, after a minute's grace for apps that double-send", async () => {
+  const s = await start();
+  const code = new URL((await form("/approve", { id: idIn(s.html), key: ownerKey, decision: "approve" })).headers.get("location")!).searchParams.get("code")!;
+  const get = async (f: Record<string, string>) => { const r = await form("/token", { client_id: s.client.client_id, ...f }); return { status: r.status, ...((await r.json()) as { access_token: string; refresh_token: string }) }; };
+  const first = await get({ grant_type: "authorization_code", code, code_verifier: s.verifier, redirect_uri: CB });
+  const second = await get({ grant_type: "refresh_token", refresh_token: first.refresh_token });
+  assert.equal((await get({ grant_type: "refresh_token", refresh_token: first.refresh_token })).status, 400);
+  assert.equal((await list("one", second.access_token)).status, 200, "a quick repeat is only refused");
+  store.db.exec("UPDATE tokens SET json = json_set(json, '$.spentAt', json_extract(json, '$.spentAt') - 61) WHERE kind='spent'");
+  assert.equal((await get({ grant_type: "refresh_token", refresh_token: first.refresh_token })).status, 400);
+  assert.equal((await list("one", second.access_token)).status, 401);
+  assert.equal((await get({ grant_type: "refresh_token", refresh_token: second.refresh_token })).status, 400);
+});
+
+test("disconnecting an app ends its access and refresh tokens together, and only its own", async () => {
+  const signIn = async () => {
+    const s = await start();
+    const code = new URL((await form("/approve", { id: idIn(s.html), key: ownerKey, decision: "approve" })).headers.get("location")!).searchParams.get("code")!;
+    const t = (await (await form("/token", { grant_type: "authorization_code", client_id: s.client.client_id, code, code_verifier: s.verifier, redirect_uri: CB })).json()) as { access_token: string; refresh_token: string };
+    return { ...t, id: s.client.client_id };
+  };
+  const [a, b] = [await signIn(), await signIn()];
+  await form("/revoke", { client_id: b.id, token: a.refresh_token });
+  assert.equal((await list("one", a.access_token)).status, 200, "another app cannot revoke it");
+  await form("/revoke", { client_id: a.id, token: a.refresh_token });
+  assert.equal((await list("one", a.access_token)).status, 401);
+  assert.equal((await list("one", b.access_token)).status, 200);
+});
+
+test("five wrong keys end the request, and strangers cannot fill the disk", async () => {
+  let id = idIn((await start()).html);
+  for (let i = 0; i < 4; i++) id = idIn(await (await form("/approve", { id, key: "no", decision: "approve" })).text());
+  assert.match(await (await form("/approve", { id, key: "no", decision: "approve" })).text(), /Too many/);
+  const log = join(dir, "data", "audit.log"), size = readFileSync(log).length;
+  await form("/approve", { id: "x", key: "y", decision: "approve" }); await form("/credentials", { id: "x" });
+  assert.equal(readFileSync(log).length, size);
+  const count = (t: string) => (store.db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;
+  for (let i = 0; i < MAX_UNAPPROVED + 50; i++) store.putClient(`c${i}`, {});
+  assert.ok(count("clients") <= MAX_UNAPPROVED + count("approved_clients")); assert.ok(store.getClient(`c${MAX_UNAPPROVED + 49}`));
+  for (let i = 0; i < MAX_PENDING + 5; i++) store.putPending({ id: `p${i}`, expiresAt: 9e9 } as never);
+  assert.equal(count("pending"), MAX_PENDING);
+  store.db.exec("DELETE FROM pending");
+  assert.equal(statSync(join(dir, "data", "gateway.db")).mode & 0o077, 0);
 });
 
 test("the access command works against a running gateway", async () => {

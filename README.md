@@ -26,6 +26,18 @@ Both secrets are shown once and stored only as hashes. `deploy/mcp-gateway.servi
 
 Device tokens keep working when `publicUrl` changes; OAuth sign-ins do not. Removing an MCP ends its tokens for good.
 
+## Hardening
+
+Before going online, this fork was checked against the published advisories of mcphub, docker/mcp-gateway, mcp-proxy, FastMCP, ContextForge and the MCP TypeScript SDK, plus issue titles, open and closed, from related gateways (2026-12-25). That added:
+
+- Requests are forwarded as the gateway parsed them, so a doubled key can't show the tool policy one name and the MCP another.
+- An MCP that answers with a redirect is refused, so its `headers` go nowhere else.
+- Revoking a token also ends its open streams within seconds.
+- Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in.
+- Unapproved registrations and sign-ins are capped, and five wrong owner keys end a request.
+
+Known limits: `tools` rules cover tools, not an MCP's resources or prompts. The gateway can't tell a wise tool call from a foolish one; that is still up to whoever reads the approval.
+
 ## The LM Studio MCP (optional)
 
 The gateway neither starts nor needs it. To turn it on, install `deploy/lmstudio-mcp.service` and list it under `upstreams`, as `config.owner.example.json` does; to do without, skip both.
