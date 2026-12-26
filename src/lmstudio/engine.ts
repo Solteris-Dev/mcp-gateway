@@ -38,14 +38,14 @@ interface RawModel {
   capabilities?: { vision?: boolean; reasoning?: { allowed_options?: string[] } };
 }
 
-/** A local program's request to leave a model loaded. Without a model it covers whatever is loaded. */
-export interface Hold { who: string; why: string; model?: string; since: number }
+/** A local program's request to leave a model loaded. A firm one cannot be overridden by an agent. Without a model it covers whatever is loaded. */
+export interface Hold { who: string; why: string; model?: string; firm?: boolean; since: number }
 
 /** An error whose message is meant for the asking model: it says what to do next. */
 export class AskError extends Error {}
 
 const GB = 1e9;
-export const describeHolds = (hs: Hold[]) => (hs.length ? ` [held by ${hs.map((h) => `${h.who}: ${h.why}, ${Math.round((Date.now() - h.since) / 60_000)} min`).join("; ")}]` : "");
+export const describeHolds = (hs: Hold[]) => (hs.length ? ` [held by ${hs.map((h) => `${h.who}: ${h.why}, ${Math.round((Date.now() - h.since) / 60_000)} min${h.firm ? ", firm" : ""}`).join("; ")}]` : "");
 const ended = (j: Job) => j.status === "done" || j.status === "failed" || j.status === "stopped";
 
 export class Engine {
@@ -227,24 +227,26 @@ export class Engine {
   }
 
   /**
-   * Holds are requests, so `force` overrides them; it is for when the user said so.
+   * `force` overrides ordinary holds, for when the user said so. Nothing here overrides a firm one: only a program on
+   * this computer can place it, and the user can still close that program or unload in LM Studio itself.
    * Unload one model, or every model, whoever loaded it. Open to every caller on purpose: loading it again is cheap.
    * Only a model that is answering one of this server's questions is left alone.
    */
-  async unload(key?: string, force = false): Promise<{ unloaded: string[]; busy: string[]; held: string[] }> {
+  async unload(key?: string, force = false): Promise<{ unloaded: string[]; busy: string[]; held: string[]; firm: string[] }> {
     const models = await this.raw();
     if (key !== undefined && !models.some((m) => m.key === key)) throw new AskError(`No model '${key}' here. Loaded now: ${models.filter((m) => m.loaded_instances?.length).map((m) => m.key).join(", ") || "none"}`);
     const active = [...this.jobs.values()].find((j) => j.status === "loading" || j.status === "running");
-    const unloaded: string[] = [], busy: string[] = [], held: string[] = [];
+    const unloaded: string[] = [], busy: string[] = [], held: string[] = [], firm: string[] = [];
     for (const m of models) {
       if (!m.loaded_instances?.length || (key !== undefined && m.key !== key)) continue;
       if (active?.ask.model === m.key) { busy.push(`${m.key} (answer_id ${active.id})`); continue; }
       const holds = this.heldBy(m.key);
+      if (holds.some((h) => h.firm)) { firm.push(m.key + describeHolds(holds)); continue; }
       if (holds.length && !force) { held.push(m.key + describeHolds(holds)); continue; }
       for (const i of m.loaded_instances) { await this.api("models/unload", { instance_id: i.id }); this.own.delete(i.id); }
       unloaded.push(m.key);
     }
-    return { unloaded, busy, held };
+    return { unloaded, busy, held, firm };
   }
 
   private async unloadOwn(closing = false): Promise<void> {

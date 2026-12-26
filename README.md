@@ -65,7 +65,7 @@ curl -N http://127.0.0.1:8096/hold --json '{"who":"captions","why":"live talk","
 
 The hold ends when the connection does, so a crash can't leave one behind. Leave `model` out to cover whatever is loaded. A model that isn't loaded yet gets its room kept free.
 
-A hold is a request, not a lock. `unload_model` reports who is holding the model and why, and unloads it anyway if called again with `force`. Only this server knows about holds: LM Studio's own app, `lms unload` and other programs don't look at them. Questions may still be sent to a held model, which can slow it down.
+An ordinary hold is a request: `unload_model` reports who is holding the model and why, and unloads it anyway if called again with `force`. For work that must not be cut off, add `--firm` (or `"firm":true`), and no agent can unload the model until the program ends. You still can, by closing the program or in LM Studio. Agents can't place holds; only programs on this computer can. Only this server knows about holds: LM Studio's own app, `lms unload` and other programs don't look at them. Questions may still be sent to a held model, which can slow it down.
 
 Answers live in memory for 2 hours and are lost on restart. LM Studio itself also keeps the conversation, so follow-ups work.
 

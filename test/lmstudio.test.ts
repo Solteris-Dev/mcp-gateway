@@ -134,6 +134,18 @@ test("a held model stays until its program lets go, or the user insists", async 
   assert.equal((await call("unload_model")).text, "Unloaded: big");
 });
 
+test("a firm hold cannot be forced by an agent, and ends with its program", async () => {
+  fake.loaded.set("mine", "big"); fake.loaded.set("mine2", "small");
+  const soft = await hold({ who: "a", why: "b", model: "big" }), h = await hold({ who: "captions", why: "live talk", model: "big", firm: true });
+  const r = await call("unload_model", { force: true });
+  assert.match(r.text, /Unloaded: small\nLeft loaded, and force will not change that: big .*captions: live talk, 0 min, firm/);
+  assert.deepEqual([...fake.loaded.values()], ["big"]);
+  await h.drop();
+  assert.match((await call("unload_model", { model: "big" })).text, /call again with force true/);
+  assert.equal((await call("unload_model", { model: "big", force: true })).text, "Unloaded: big");
+  await soft.drop();
+});
+
 test("a hold also covers this server's own swapping, and keeps room for a model not loaded yet", async () => {
   await call("ask_model", { model: "big", prompt: "x" });
   const any = await hold({ who: "a", why: "b" });
@@ -158,12 +170,12 @@ test("the hold command holds while its program runs, passes on its exit code, an
   fake.loaded.set("mine", "big");
   const cli = new URL("../src/hold-cli.js", import.meta.url).pathname;
   const run = (port: number, code: string) => new Promise<{ code: number | null; err: string }>((ok) => {
-    const c = spawn(process.execPath, [cli, "--model", "big", "--why", "test", "--", process.execPath, "-e", code], { env: { PATH: process.env.PATH, LMSTUDIO_MCP_URL: `http://127.0.0.1:${port}` } });
+    const c = spawn(process.execPath, [cli, "--firm", "--model", "big", "--why", "test", "--", process.execPath, "-e", code], { env: { PATH: process.env.PATH, LMSTUDIO_MCP_URL: `http://127.0.0.1:${port}` } });
     let err = ""; c.stderr.on("data", (d) => (err += d)); c.on("close", (code) => ok({ code, err }));
   });
   const done = run(mcp.port, "setTimeout(() => process.exit(7), 700)");
   for (let i = 0; i < 40 && !mcp.engine.heldBy("big").length; i++) await new Promise((r) => setTimeout(r, 25));
-  assert.match((await call("unload_model")).text, /in use by another program/);
+  assert.match((await call("unload_model", { force: true })).text, /force will not change that/);
   assert.equal((await done).code, 7);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(mcp.engine.heldBy("big").length, 0);

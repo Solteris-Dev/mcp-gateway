@@ -7,7 +7,7 @@ import { AskError, describeHolds, Engine, type EngineOptions, type Job } from ".
 
 const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 const line = (max: number) => z.string().min(1).max(max).transform((s) => s.replace(/[\p{Cc}\s]+/gu, " ").trim());
-const HOLD = z.object({ who: line(60), why: line(160), model: z.string().max(200).optional() }).strict();
+const HOLD = z.object({ who: line(60), why: line(160), model: z.string().max(200).optional(), firm: z.boolean().optional() }).strict();
 const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError } : {}) });
 const guard = async (f: () => Promise<string>) => {
   try { return text(await f()); }
@@ -74,12 +74,13 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
   s.registerTool("unload_model", {
     title: "Unload local models", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Free the user's GPU by unloading a model, or all of them, including ones the user loaded. Use it when the user asks, or to make room for a model they asked for. Nothing is deleted: a model loads again when next asked. Say which ones you unloaded. A program on this computer may be holding a model; then this says who and why instead, so tell the user.",
-    inputSchema: { model: z.string().max(200).optional().describe("A key from list_models. Leave out to unload everything"), force: z.boolean().optional().describe("Unload even if a program holds it. Only after the user has heard who holds it and still wants it gone") },
+    inputSchema: { model: z.string().max(200).optional().describe("A key from list_models. Leave out to unload everything"), force: z.boolean().optional().describe("Unload even if a program holds it. Only after the user has heard who holds it and still wants it gone. Firm holds ignore it") },
   }, (a) => guard(async () => {
-    const { unloaded, busy, held } = await engine.unload(a.model, a.force);
-    return [unloaded.length ? `Unloaded: ${unloaded.join(", ")}` : busy.length + held.length ? "" : "Nothing to unload; it was not loaded.",
+    const { unloaded, busy, held, firm } = await engine.unload(a.model, a.force);
+    return [unloaded.length ? `Unloaded: ${unloaded.join(", ")}` : busy.length + held.length + firm.length ? "" : "Nothing to unload; it was not loaded.",
       busy.length ? `Still answering, so left loaded: ${busy.join(", ")}. Call stop_answer first if it should stop.` : "",
-      held.length ? `Left loaded, in use by another program: ${held.join(", ")}. If the user still wants it unloaded, call again with force true.` : ""].filter(Boolean).join("\n");
+      held.length ? `Left loaded, in use by another program: ${held.join(", ")}. If the user still wants it unloaded, call again with force true.` : "",
+      firm.length ? `Left loaded, and force will not change that: ${firm.join(", ")}. The program asked not to be interrupted by agents. Tell the user; they can close that program or unload the model in LM Studio.` : ""].filter(Boolean).join("\n");
   }));
   return s;
 }
@@ -95,7 +96,7 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
   // send that here without asking first, and it is never told yes.
   app.post("/hold", express.json({ limit: "4kb" }), async (req, res) => {
     const p = HOLD.safeParse(req.body);
-    if (!p.success) { res.status(400).json({ error: 'send JSON: {"who":"my-program","why":"live captions","model":"a key from LM Studio; leave out for whatever is loaded"}' }); return; }
+    if (!p.success) { res.status(400).json({ error: 'send JSON: {"who":"my-program","why":"live captions","model":"a key from LM Studio; leave out for whatever is loaded","firm":false}' }); return; }
     let release: () => void;
     try { release = await engine.hold(p.data); }
     catch (e) { res.status(e instanceof AskError ? 409 : 500).json({ error: e instanceof AskError ? e.message : "internal error" }); return; }
