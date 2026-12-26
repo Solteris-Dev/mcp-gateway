@@ -50,11 +50,16 @@ const ended = (j: Job) => j.status === "done" || j.status === "failed" || j.stat
 
 export class Engine {
   private jobs = new Map<string, Job>();
-  private aborts = new Map<string, AbortController>();
+  private aborts = new Map<string, { ac: AbortController; previous?: string }>();
   private waiters = new Map<string, Set<() => void>>();
   private own = new Set<string>();
   private holds = new Set<Hold>();
-  private tail: Promise<void> = Promise.resolve();
+  private shutdown = new AbortController();
+  private checking = 0;
+  private checkingHolds = 0;
+  private changes: Promise<void> = Promise.resolve();
+  private worker?: Promise<void>;
+  private expiry = new Map<string, NodeJS.Timeout>();
   private idleTimer?: NodeJS.Timeout;
   private o: Required<Omit<EngineOptions, "apiKey">> & { apiKey?: string };
 
@@ -96,37 +101,57 @@ export class Engine {
     }));
   }
 
+  // Model inventory changes and hold acquisition must agree on a single ordering.
+  // Keep the (potentially very long) chat outside this critical section.
+  private change<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.changes.then(() => { this.shutdown.signal.throwIfAborted(); return fn(); });
+    this.changes = result.then(() => {}, () => {});
+    return result;
+  }
+
   /** Ask that a model stay loaded until the returned function is called. A model not loaded yet gets its room kept free. */
   async hold(h: Omit<Hold, "since">): Promise<() => void> {
-    if (this.holds.size >= 50) throw new AskError("50 holds are already open; something is not closing its connections.");
-    if (h.model !== undefined) {
-      const known = await this.raw();
-      if (!known.some((m) => m.key === h.model)) throw new AskError(`No model '${h.model}' here. Use one of: ${known.map((m) => m.key).join(", ")}`);
-    }
-    const hold = { ...h, since: Date.now() };
-    this.holds.add(hold);
-    return () => { if (this.holds.delete(hold)) this.startIdleTimer(); };
+    if (this.holds.size + this.checkingHolds >= 50) throw new AskError("50 holds are already open; something is not closing its connections.");
+    this.checkingHolds++;
+    try {
+      return await this.change(async () => {
+        if (h.model !== undefined) {
+          const known = await this.raw();
+          this.shutdown.signal.throwIfAborted();
+          if (!known.some((m) => m.key === h.model)) throw new AskError(`No model '${h.model}' here. Use one of: ${known.map((m) => m.key).join(", ")}`);
+        }
+        const hold = { ...h, since: Date.now() };
+        this.holds.add(hold);
+        return () => { if (!this.shutdown.signal.aborted && this.holds.delete(hold)) this.startIdleTimer(); };
+      });
+    } finally { this.checkingHolds--; }
   }
 
   heldBy(key: string): Hold[] { return [...this.holds].filter((h) => h.model === undefined || h.model === key); }
 
   /** Put a question in the queue. Throws an AskError when it could never run, so the caller hears at once. */
   async ask(ask: Ask): Promise<Job> {
-    this.forgetOld();
+    this.shutdown.signal.throwIfAborted();
+    let previous: string | undefined;
     if (ask.continueFrom) {
       const prev = this.jobs.get(ask.continueFrom);
       if (!prev) throw new AskError("continue_from names an answer this server no longer has (they are kept for 2 hours). Ask again without it and put the needed context in the prompt.");
-      if (!prev.responseId) throw new AskError(`continue_from needs a finished answer; that one is ${prev.status}.`);
+      previous = prev.responseId;
+      if (prev.status !== "done" || !previous) throw new AskError(`continue_from needs a finished answer; that one is ${prev.status}.`);
       if (prev.ask.model !== ask.model) throw new AskError(`continue_from only works with the model that gave the answer: ${prev.ask.model}.`);
     }
-    if ([...this.jobs.values()].filter((j) => !ended(j)).length >= this.o.maxWaiting) throw new AskError(`${this.o.maxWaiting} questions are already waiting. Collect or stop one before asking more.`);
-    const known = await this.raw();
+    if (this.aborts.size + this.checking >= this.o.maxWaiting) throw new AskError(`${this.o.maxWaiting} questions are already waiting. Collect or stop one before asking more.`);
+    this.checking++;
+    let known: RawModel[];
+    try { known = await this.raw(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15_000)])); }
+    finally { this.checking--; }
+    this.shutdown.signal.throwIfAborted();
     if (!known.some((m) => m.key === ask.model)) throw new AskError(`No model '${ask.model}' here. Use one of: ${known.map((m) => m.key).join(", ")}`);
     const job: Job = { id: randomBytes(12).toString("base64url"), ask, status: "queued", text: "", reasoningChars: 0, createdAt: Date.now() };
     const ac = new AbortController();
     this.jobs.set(job.id, job);
-    this.aborts.set(job.id, ac);
-    this.tail = this.tail.then(() => this.run(job, ac));
+    this.aborts.set(job.id, { ac, previous });
+    if (!this.worker) this.worker = this.drain();
     return job;
   }
 
@@ -157,7 +182,7 @@ export class Engine {
 
   stop(id: string): Job {
     const j = this.get(id);
-    if (!ended(j)) { this.end(j, "stopped"); this.aborts.get(id)?.abort(); }
+    if (!ended(j)) { this.aborts.get(id)?.ac.abort(); this.end(j, "stopped"); }
     return j;
   }
 
@@ -166,9 +191,24 @@ export class Engine {
     job.status = status; job.error = error; job.endedAt = Date.now();
     for (const w of [...(this.waiters.get(job.id) ?? [])]) w();
     this.waiters.delete(job.id);
+    this.aborts.delete(job.id);
+    job.ask = { model: job.ask.model, prompt: "" };
+    this.expiry.set(job.id, setTimeout(() => {
+      this.jobs.delete(job.id);
+      this.expiry.delete(job.id);
+    }, this.o.keepMs).unref());
   }
 
-  private async run(job: Job, ac: AbortController): Promise<void> {
+  private async drain(): Promise<void> {
+    while (this.aborts.size) {
+      const [id, { ac, previous }] = this.aborts.entries().next().value!;
+      await this.run(this.jobs.get(id)!, ac, previous);
+    }
+    this.worker = undefined;
+    this.startIdleTimer();
+  }
+
+  private async run(job: Job, ac: AbortController, previous?: string): Promise<void> {
     if (ended(job)) return;
     clearTimeout(this.idleTimer);
     const limit = setTimeout(() => {
@@ -178,10 +218,10 @@ export class Engine {
     job.startedAt = Date.now();
     try {
       job.status = "loading";
-      const instance = await this.ensureLoaded(job.ask.model, ac.signal);
+      const instance = await this.change(() => this.ensureLoaded(job.ask.model, ac.signal));
       if (ended(job)) return;
       job.status = "running";
-      await this.stream(job, instance, ac.signal);
+      await this.stream(job, instance, ac.signal, previous);
       if (job.responseId) this.end(job, "done");
       else this.end(job, "failed", "LM Studio ended the answer early without saying why. The prompt may be longer than the model's loaded context.");
     } catch (e) {
@@ -189,14 +229,18 @@ export class Engine {
       this.end(job, "failed", e instanceof AskError ? e.message : "The connection to LM Studio broke during the answer. Try again.");
     } finally {
       clearTimeout(limit);
-      this.aborts.delete(job.id);
-      this.startIdleTimer();
     }
   }
 
   private startIdleTimer() {
     clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => { this.tail = this.tail.then(() => this.unloadOwn()); }, this.o.idleMs);
+    if (this.worker || this.shutdown.signal.aborted || !this.own.size) return;
+    this.idleTimer = setTimeout(() => {
+      this.change(async () => { if (!this.worker) await this.unloadOwn(); }).catch((e) => {
+        this.o.log(`lmstudio: ${(e as Error).message}`);
+        this.startIdleTimer();
+      });
+    }, this.o.idleMs);
     this.idleTimer.unref();
   }
 
@@ -218,7 +262,8 @@ export class Engine {
         ? `'${key}' does not fit next to what is loaded or held (${kept.map((m) => m.key + describeHolds(this.heldBy(m.key))).join(", ")}), which is never unloaded automatically. Ask one of those instead, or free the GPU with unload_model and ask again.`
         : `'${key}' (${total.toFixed(1)} GB) is over this server's ${this.o.maxLoadedGb} GB limit. Pick a smaller model.`);
     }
-    await this.unloadOwn();
+    await this.unloadOwn(models);
+    signal.throwIfAborted();
     const context_length = Math.min(this.o.contextLength, target.max_context_length ?? this.o.contextLength);
     // Not cancelled by a stop: LM Studio would finish loading anyway, and the model must be remembered to be unloaded.
     const r = (await (await this.api("models/load", { model: key, context_length }, AbortSignal.timeout(5 * 60_000))).json()) as { instance_id: string };
@@ -233,6 +278,10 @@ export class Engine {
    * Only a model that is answering one of this server's questions is left alone.
    */
   async unload(key?: string, force = false): Promise<{ unloaded: string[]; busy: string[]; held: string[]; firm: string[] }> {
+    return this.change(() => this.unloadModels(key, force));
+  }
+
+  private async unloadModels(key: string | undefined, force: boolean) {
     const models = await this.raw();
     if (key !== undefined && !models.some((m) => m.key === key)) throw new AskError(`No model '${key}' here. Loaded now: ${models.filter((m) => m.loaded_instances?.length).map((m) => m.key).join(", ") || "none"}`);
     const active = [...this.jobs.values()].find((j) => j.status === "loading" || j.status === "running");
@@ -243,30 +292,37 @@ export class Engine {
       const holds = this.heldBy(m.key);
       if (holds.some((h) => h.firm)) { firm.push(m.key + describeHolds(holds)); continue; }
       if (holds.length && !force) { held.push(m.key + describeHolds(holds)); continue; }
-      for (const i of m.loaded_instances) { await this.api("models/unload", { instance_id: i.id }); this.own.delete(i.id); }
+      for (const i of m.loaded_instances) { await this.unloadInstance(i.id); this.own.delete(i.id); }
       unloaded.push(m.key);
     }
     return { unloaded, busy, held, firm };
   }
 
-  private async unloadOwn(closing = false): Promise<void> {
+  private async unloadInstance(id: string) {
+    const r = await this.api("models/unload", { instance_id: id });
+    await r.body?.cancel();
+  }
+
+  private async unloadOwn(models?: RawModel[]): Promise<void> {
+    if (!this.own.size) return;
     const keyOf = new Map<string, string>();
-    if (this.own.size && this.holds.size && !closing) for (const m of await this.raw().catch(() => [])) for (const i of m.loaded_instances ?? []) keyOf.set(i.id, m.key);
+    for (const m of models ?? await this.raw()) for (const i of m.loaded_instances ?? []) keyOf.set(i.id, m.key);
     for (const id of [...this.own]) {
-      if (this.holds.size && !closing && this.heldBy(keyOf.get(id) ?? id).length) continue;
+      const key = keyOf.get(id);
+      if (key && this.heldBy(key).length) continue;
+      if (key) await this.unloadInstance(id);
       this.own.delete(id);
-      await this.api("models/unload", { instance_id: id }).catch((e) => this.o.log(`lmstudio: could not unload ${id}: ${(e as Error).message}`));
     }
   }
 
-  private async stream(job: Job, instance: string, signal: AbortSignal): Promise<void> {
+  private async stream(job: Job, instance: string, signal: AbortSignal, previous?: string): Promise<void> {
     const a = job.ask;
     // No `integrations`: a question from outside must not reach the MCP servers set up inside LM Studio.
     const r = await this.api("chat", {
       model: instance, input: a.prompt, stream: true, store: true,
       ...(a.system ? { system_prompt: a.system } : {}), ...(a.reasoning ? { reasoning: a.reasoning } : {}),
       ...(a.temperature === undefined ? {} : { temperature: a.temperature }), ...(a.maxOutputTokens ? { max_output_tokens: a.maxOutputTokens } : {}),
-      ...(a.continueFrom ? { previous_response_id: this.get(a.continueFrom).responseId } : {}),
+      ...(previous ? { previous_response_id: previous } : {}),
     }, signal);
     const decoder = new TextDecoder();
     let buf = "";
@@ -290,15 +346,23 @@ export class Engine {
     }
   }
 
-  private forgetOld() {
-    for (const [id, j] of this.jobs) if (j.endedAt && Date.now() - j.endedAt > this.o.keepMs) this.jobs.delete(id);
-  }
-
   /** Stop everything and give the GPU back. */
   async close(): Promise<void> {
-    for (const j of this.jobs.values()) if (!ended(j)) this.stop(j.id);
-    await this.tail;
+    if (this.closing) return this.closing;
+    return this.closing = this.cleanup();
+  }
+
+  private closing?: Promise<void>;
+  private async cleanup() {
+    this.shutdown.abort();
     clearTimeout(this.idleTimer);
-    await this.unloadOwn(true);
+    for (const j of this.jobs.values()) if (!ended(j)) this.stop(j.id);
+    await Promise.all([this.worker, this.changes]);
+    for (const timer of this.expiry.values()) clearTimeout(timer);
+    this.expiry.clear();
+    this.jobs.clear();
+    await this.unloadOwn().catch((e) => this.o.log(`lmstudio: ${(e as Error).message}`));
+    this.holds.clear();
+    this.own.clear();
   }
 }

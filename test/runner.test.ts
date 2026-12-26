@@ -196,3 +196,15 @@ test("a child that exits at once never leaves a request unanswered", async () =>
     }
   } finally { await r.close(); }
 });
+
+test("loopback health accepts same origin and refuses unrelated browser origins", async () => {
+  const origin = `http://127.0.0.1:${runner.port}`;
+  const health = (value: string) => fetch(origin + "/healthz", { headers: { origin: value } });
+  assert.equal((await health(origin)).status, 200);
+  assert.equal((await health("https://example.org")).status, 403);
+});
+
+test("MCP POST negotiates JSON before parsing", async () => {
+  const r = await fetch(`http://127.0.0.1:${runner.port}/mcp`, { method: "POST", headers: { "content-type": "text/plain" } });
+  assert.equal(r.status, 415);
+});

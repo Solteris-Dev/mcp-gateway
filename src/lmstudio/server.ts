@@ -1,3 +1,4 @@
+import { jsonRequest, localRequest } from "../requests.js";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import { z } from "zod";
@@ -5,7 +6,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { AskError, describeHolds, Engine, type EngineOptions, type Job } from "./engine.js";
 
-const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 const line = (max: number) => z.string().min(1).max(max).transform((s) => s.replace(/[\p{Cc}\s]+/gu, " ").trim());
 const HOLD = z.object({ who: line(60), why: line(160), model: z.string().max(200).optional(), firm: z.boolean().optional() }).strict();
 const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError } : {}) });
@@ -90,7 +90,7 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
   const engine = new Engine(opts);
   const app = express();
   app.disable("x-powered-by");
-  app.use((req, res, next) => { if (LOCAL_HOST.test(req.headers.host ?? "")) next(); else res.status(403).end(); }); // DNS-rebinding guard
+  app.use((req, res, next) => { if (localRequest(req.headers)) next(); else res.status(403).end(); }); // DNS-rebinding guard
   app.get("/healthz", (_req, res) => { res.json({ ok: true }); });
   // A hold lasts as long as its connection, so a program that crashes lets go by itself. JSON only: a web page cannot
   // send that here without asking first, and it is never told yes.
@@ -105,7 +105,10 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
     const beat = setInterval(() => res.write("\n"), 30_000); // some HTTP clients give up on a silent connection
     res.on("close", () => { clearInterval(beat); release(); });
   });
-  app.post("/mcp", express.json({ limit: "4mb" }), async (req, res) => {
+  app.post("/mcp", (req, res, next) => {
+    if (!jsonRequest(req.headers)) { res.status(415).end(); return; }
+    next();
+  }, express.json({ limit: "4mb" }), async (req, res) => {
     const server = buildServer(engine, opts.waitMs ?? 45_000);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
@@ -117,6 +120,11 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
   await new Promise<void>((ok, fail) => { http.once("listening", ok); http.once("error", fail); });
   return {
     port: (http.address() as AddressInfo).port, engine,
-    close: async () => { http.closeAllConnections(); await Promise.all([new Promise((r) => http.close(r)), engine.close()]); },
+    close: async () => {
+      const closed = new Promise((r) => http.close(r));
+      const cleanup = engine.close(); // freeze active holds before disconnecting their owners
+      http.closeAllConnections();
+      await Promise.all([closed, cleanup]);
+    },
   };
 }

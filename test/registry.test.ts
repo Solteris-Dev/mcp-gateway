@@ -1,3 +1,4 @@
+import { googleSignIn } from "./consent.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -67,10 +68,7 @@ async function token(name: string) {
   const verifier = b64(randomBytes(32)), challenge = b64(createHash("sha256").update(verifier).digest());
   const a = new URL(`${base}/authorize`);
   a.search = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", state: "s", resource, scope: "mcp" }).toString();
-  const r1 = await fetch(a, { redirect: "manual" });
-  assert.equal(r1.status, 302, `authorize for ${name}`);
-  const r2 = await fetch(r1.headers.get("location")!, { redirect: "manual" });
-  const r3 = await fetch(r2.headers.get("location")!, { redirect: "manual" });
+  const r3 = await googleSignIn(a);
   const cb = new URL(r3.headers.get("location")!);
   const t = await fetch(`${base}/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", client_id: client.client_id, code: cb.searchParams.get("code")!, code_verifier: verifier, redirect_uri: CB, resource }) });
   assert.equal(t.status, 200);

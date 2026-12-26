@@ -32,9 +32,13 @@ Before going online, this fork was checked against the published advisories of m
 
 - Requests are forwarded as the gateway parsed them, so a doubled key can't show the tool policy one name and the MCP another.
 - An MCP that answers with a redirect is refused, so its `headers` go nowhere else.
-- Revoking a token also ends its open streams within seconds.
-- Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in.
+- Revoking a token ends its open streams within seconds. Expiry also closes streams.
+- Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in immediately. Send only one refresh at a time.
 - Unapproved registrations and sign-ins are capped, and five wrong owner keys end a request.
+
+Both sign-in modes ask for approval of the client, callback and MCP address. Google mode needs a short-lived browser cookie for the return trip. The gateway supports the `mcp` scope. Before publishing, set `publicUrl` to the canonical HTTPS origin of the tunnel without a trailing slash. Keep the listener on loopback behind exactly one HTTP proxy.
+
+Gateway audit entries rotate at 8 MiB with one previous file (`audit.log.1`). Entries over 16 KiB are summarized. Per source address, the gateway allows 60 requests a minute across approval, callback and credential forms, and 600 a minute across other routes. The SDK's endpoint limits and the 240 requests per minute per account per MCP also apply. Shared addresses share the source limits.
 
 Known limits: `tools` rules cover tools, not an MCP's resources or prompts. The gateway can't tell a wise tool call from a foolish one; that is still up to whoever reads the approval.
 

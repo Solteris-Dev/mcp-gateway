@@ -1,3 +1,4 @@
+import { jsonRequest, minuteLimit } from "./requests.js";
 import express, { type Request, type Response, type Router } from "express";
 import { Readable } from "node:stream";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
@@ -39,8 +40,7 @@ export function upstreamRouter(d: ProxyDeps): Router {
   const r = express.Router();
   const doFetch = d.fetchImpl ?? fetch;
   const allowed = (t: string) => upstreamToolAllowed(d.upstream, t);
-  const windowHits = new Map<string, number[]>();
-  const limited = (who: string) => { const t = Date.now(), hits = (windowHits.get(who) ?? []).filter((x) => t - x < 60_000); hits.push(t); windowHits.set(who, hits); return hits.length > 240; };
+  const limited = minuteLimit(240);
 
   r.get(`/.well-known/oauth-protected-resource/${d.name}/mcp`, (_req, res) => {
     res.json({ resource: d.resource, authorization_servers: [d.publicAuthServer], scopes_supported: ["mcp"], bearer_methods_supported: ["header"], resource_name: d.upstream.title ?? d.name });
@@ -48,10 +48,14 @@ export function upstreamRouter(d: ProxyDeps): Router {
 
   r.all(`/${d.name}/mcp`,
     requireBearerAuth({ verifier: d.verifier, resourceMetadataUrl: d.metadataUrl, expectedResource: new URL(d.resource) }),
+    (req, res, next) => {
+      if (limited(String(req.auth?.extra?.email ?? "?"))) { res.status(429).json({ error: "rate_limited" }); return; }
+      if (req.method === "POST" && !jsonRequest(req.headers)) { res.status(415).end(); return; }
+      next();
+    },
     express.raw({ type: () => true, limit: "4mb" }),
     async (req: Request, res: Response) => {
       const email = String(req.auth?.extra?.email ?? "?");
-      if (limited(email)) { res.status(429).json({ error: "rate_limited" }); return; }
       const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       let msgs: Msg[] = [], body: string | undefined;
       if (req.method === "POST" && raw.length) {
@@ -74,11 +78,21 @@ export function upstreamRouter(d: ProxyDeps): Router {
       }
       for (const h of FORWARD_REQ) { const v = req.header(h); if (v) headers[h] = v; }
       const ac = new AbortController();
-      // A stream can outlive its token. Expiry lets a running call finish; a revoked token ends it.
-      const token = req.auth!.token, expires = req.auth!.expiresAt!;
-      const recheck = setInterval(() => { if (Date.now() / 1000 < expires) d.verifier.verifyAccessToken(token).catch(() => { ac.abort(); res.destroy(); }); }, d.recheckMs ?? 5000);
-      recheck.unref();
-      res.on("close", () => { clearInterval(recheck); ac.abort(); });
+      // Long-lived device tokens can exceed Node's maximum single timeout.
+      const token = req.auth!.token, expires = req.auth!.expiresAt! * 1000;
+      const stop = () => { ac.abort(); res.destroy(); };
+      const interval = d.recheckMs ?? 5000;
+      const check = () => {
+        if (res.destroyed || res.writableEnded) return;
+        if (Date.now() >= expires) { stop(); return; }
+        d.verifier.verifyAccessToken(token).then(schedule, stop);
+      };
+      let timer: NodeJS.Timeout;
+      const schedule = () => {
+        if (!res.destroyed && !res.writableEnded) timer = setTimeout(check, Math.min(interval, expires - Date.now())).unref();
+      };
+      schedule();
+      res.on("close", () => { clearTimeout(timer); ac.abort(); });
       let up: Response | globalThis.Response;
       try { up = await doFetch(d.upstream.url, { method: req.method, headers, body: req.method === "POST" ? body ?? "" : undefined, signal: ac.signal, redirect: "manual" }) as globalThis.Response; }
       catch { if (!res.headersSent) res.status(502).json({ error: "upstream_unreachable" }); return; }

@@ -6,9 +6,10 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Engine } from "../src/lmstudio/engine.js";
 import { startLmStudio } from "../src/lmstudio/server.js";
 
-interface Fake { loaded: Map<string, string>; calls: { path: string; body: Record<string, unknown> }[]; hold: boolean; chat: (res: http.ServerResponse, body: Record<string, unknown>) => void; dropped: number; running: number; peak: number }
+interface Fake { unloading?: () => Promise<void>; failUnload?: boolean; loaded: Map<string, string>; calls: { path: string; body: Record<string, unknown> }[]; hold: boolean; chat: (res: http.ServerResponse, body: Record<string, unknown>) => void; dropped: number; running: number; peak: number }
 const SIZES: Record<string, number> = { small: 2e9, big: 20e9, big2: 21e9, huge: 40e9 };
 let fake: Fake, lm: http.Server, mcp: Awaited<ReturnType<typeof startLmStudio>>, client: Client;
 const send = (res: http.ServerResponse, e: { type: string; [k: string]: unknown }) => res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
@@ -26,6 +27,8 @@ beforeEach(async () => {
     if (path === "models") return json({ models: [...Object.entries(SIZES).map(([key, size_bytes]) => ({ key, type: "llm", size_bytes, max_context_length: 8192, loaded_instances: [...fake.loaded].filter(([, k]) => k === key).map(([id]) => ({ id, config: { context_length: 8192 } })), capabilities: { reasoning: { allowed_options: ["off", "on"] } } })), { key: "embedder", type: "embedding" }] });
     fake.calls.push({ path, body });
     if (path === "models/load") { fake.loaded.set(`i-${body.model}`, body.model); return json({ instance_id: `i-${body.model}` }); }
+    if (path === "models/unload") await fake.unloading?.();
+    if (path === "models/unload" && fake.failUnload) return json({ error: "busy" }, 503);
     if (path === "models/unload") { fake.loaded.delete(body.instance_id); return json({}); }
     if (body.reasoning === "high") return json({ error: { message: "Supported settings: 'off', 'on'." } }, 400);
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -206,4 +209,138 @@ test("failures say what to do next", async () => {
 test("refuses requests that arrive under another host name", async () => {
   const status = await new Promise((ok) => http.request({ port: mcp.port, host: "127.0.0.1", path: "/mcp", method: "POST", headers: { host: "evil.test" } }, (r) => { r.resume(); ok(r.statusCode); }).end());
   assert.equal(status, 403);
+});
+
+const question = { model: "small", prompt: "hi" };
+const reservation = { who: "captions", why: "live", model: "small", firm: true };
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("questions arriving together share the three slots, including validation", async () => {
+  fake.hold = true;
+  const results = await Promise.allSettled(Array.from({ length: 4 }, () => mcp.engine.ask(question)));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 3);
+  assert.match(String(results.find((r) => r.status === "rejected")?.reason), /already waiting/);
+});
+
+test("two named holds arriving for the last slot cannot both acquire it", async () => {
+  const releases = await Promise.all(Array.from({ length: 49 }, () => mcp.engine.hold({ who: "a", why: "b" })));
+  const results = await Promise.allSettled([mcp.engine.hold(reservation), mcp.engine.hold(reservation)]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  releases.forEach((release) => release());
+  await mcp.engine.hold(reservation);
+});
+
+test("stopping a queued question releases its controller without waiting for the first", async () => {
+  fake.hold = true;
+  const engine = mcp.engine;
+  const first = await engine.ask(question);
+  const second = await engine.ask(question);
+  assert.equal(second.status, "queued");
+  engine.stop(second.id);
+  assert.equal(engine["aborts"].size, 1);
+  engine.stop(first.id);
+});
+
+test("closing during validation admits no work after shutdown", async () => {
+  const engine = mcp.engine;
+  const attempts = Promise.allSettled([engine.ask(question), engine.hold(reservation)]);
+  await engine.close();
+  assert.deepEqual((await attempts).map((r) => r.status), ["rejected", "rejected"]);
+  assert.equal(engine.heldBy("small").length, 0);
+  assert.equal(chats().length, 0);
+});
+
+test("finished answers expire without another question", async (t) => {
+  const engine = new Engine({ url: `http://127.0.0.1:${(lm.address() as AddressInfo).port}`, keepMs: 30 });
+  t.after(() => engine.close());
+  const job = await engine.ask(question);
+  await engine.wait(job, 2000);
+  assert.equal(job.status, "done");
+  await delay(80);
+  assert.equal(engine["jobs"].size, 0);
+  assert.throws(() => engine.get(job.id), /No answer/);
+});
+
+test("a failed swap keeps ownership for retry and skips the new load", async () => {
+  const engine = mcp.engine;
+  const big = await engine.ask({ ...question, model: "big" });
+  await engine.wait(big, 2000);
+  fake.failUnload = true;
+  const next = await engine.ask({ ...question, model: "big2" });
+  await engine.wait(next, 2000);
+  fake.failUnload = false;
+  await engine.close();
+  assert.equal(next.status, "failed");
+  assert.equal(fake.calls.filter((c) => c.path === "models/load").length, 1);
+  assert.equal(fake.loaded.size, 0);
+});
+
+test("shutdown leaves a firm-held model loaded", async () => {
+  const engine = mcp.engine;
+  const j = await engine.ask(question);
+  await engine.wait(j, 2000);
+  await engine.hold(reservation);
+  await engine.close();
+  assert.equal(fake.loaded.get("i-small"), "small");
+});
+
+test("releasing a hold during a long answer does not queue an immediate idle unload", async (t) => {
+  const engine = new Engine({ url: `http://127.0.0.1:${(lm.address() as AddressInfo).port}`, idleMs: 100 });
+  t.after(() => engine.close());
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => { fake.chat = (res) => { finish = () => answer(res, "ok"); resolve(); }; });
+  const j = await engine.ask(question);
+  await started;
+  (await engine.hold(reservation))();
+  await delay(150);
+  finish();
+  await engine.wait(j, 2000);
+  await delay(30);
+  assert.ok(fake.loaded.has("i-small"));
+  await delay(150);
+  assert.equal(fake.loaded.size, 0);
+});
+
+test("a new firm hold waits for an in-flight unload before confirming", async () => {
+  fake.loaded.set("old", "small");
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    fake.unloading = () => new Promise<void>((done) => { release = done; resolve(); });
+  });
+  const unloading = mcp.engine.unload();
+  await started;
+  const held = mcp.engine.hold(reservation).then(() => fake.loaded.has("old"));
+  await delay(40);
+  release();
+  await unloading;
+  assert.equal(await held, false);
+});
+
+test("loopback health accepts same origin and refuses unrelated browser origins", async () => {
+  const origin = `http://127.0.0.1:${mcp.port}`;
+  const health = (value: string) => fetch(origin + "/healthz", { headers: { origin: value } });
+  assert.equal((await health(origin)).status, 200);
+  assert.equal((await health("https://example.org")).status, 403);
+});
+
+test("MCP POST negotiates JSON before parsing", async () => {
+  const r = await fetch(`http://127.0.0.1:${mcp.port}/mcp`, { method: "POST", headers: { "content-type": "text/plain" } });
+  assert.equal(r.status, 415);
+});
+
+test("server shutdown respects an open HTTP hold through cleanup", async () => {
+  const j = await mcp.engine.ask(question);
+  await mcp.engine.wait(j, 2000);
+  const h = await hold(reservation);
+  assert.equal(h.status, 200);
+  await mcp.close();
+  assert.equal(fake.loaded.get("i-small"), "small");
+});
+
+test("a stopped question never needs to retain the original prompt for retrieval", async () => {
+  fake.hold = true;
+  const job = await mcp.engine.ask(question);
+  mcp.engine.stop(job.id);
+  assert.equal(mcp.engine.get(job.id).ask.prompt, "");
+  assert.equal(question.prompt, "hi");
 });

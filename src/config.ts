@@ -64,7 +64,11 @@ const NAME = /^[a-z0-9][a-z0-9-]{0,30}$/;
 export function parseConfig(raw: unknown): Config {
   const c = raw as Partial<Config>;
   const fail = (m: string): never => { throw new Error(`config: ${m}`); };
-  if (!c.publicUrl || !/^https?:\/\//.test(c.publicUrl) || c.publicUrl.endsWith("/")) fail("publicUrl must be an origin without trailing slash");
+  if (typeof c.publicUrl !== "string" || !/^https?:\/\//.test(c.publicUrl) || !URL.canParse(c.publicUrl) || new URL(c.publicUrl).origin !== c.publicUrl) fail("publicUrl must be an origin without trailing slash");
+  for (const field of ["accessTokenTtlSec", "refreshTokenTtlSec"] as const) {
+    const ttl = c[field];
+    if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl <= 0 || !Number.isSafeInteger(ttl + Math.floor(Date.now() / 1000)))) fail(`${field} must be a positive whole number of seconds`);
+  }
   if (c.google !== undefined) {
     if (!c.google?.clientId || !c.google?.clientSecret) fail("google needs clientId and clientSecret (leave google out to use the owner key)");
     if (!c.allowedEmails?.length) fail("allowedEmails must list at least one account");

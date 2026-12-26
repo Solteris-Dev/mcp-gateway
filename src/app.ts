@@ -1,8 +1,9 @@
 import express from "express";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import type { Config } from "./config.js";
+import { localRequest, minuteLimit, oauthStore } from "./requests.js";
 import { Registry } from "./registry.js";
 import { Store } from "./store.js";
 import { GatewayProvider } from "./provider.js";
@@ -13,7 +14,16 @@ import type { Router } from "express";
 export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: boolean; log?: (msg: string) => void } = {}) {
   const store = new Store(cfg.dataDir);
   const auditPath = join(cfg.dataDir, "audit.log");
-  const audit = (e: Record<string, unknown>) => { try { appendFileSync(auditPath, JSON.stringify({ ts: new Date().toISOString(), ...e }) + "\n", { mode: 0o600 }); } catch { /* never block a request on logging */ } };
+  const audit = (e: Record<string, unknown>) => {
+    try {
+      const ts = new Date().toISOString();
+      let line = JSON.stringify({ ts, ...e }) + "\n";
+      if (Buffer.byteLength(line) > 16_384) line = JSON.stringify({ ts, event: e.event, truncated: true }) + "\n";
+      const size = statSync(auditPath, { throwIfNoEntry: false })?.size ?? 0;
+      if (size + Buffer.byteLength(line) > 8 * 1024 * 1024) renameSync(auditPath, auditPath + ".1");
+      appendFileSync(auditPath, line, { mode: 0o600 });
+    } catch { /* never block a request on logging */ }
+  };
   const registry = new Registry(cfg.upstreams, {
     dir: cfg.upstreamsDir, log: opts.log,
     onRemoved: (names) => { for (const n of names) { store.revokeResource(provider.resourceUrl(n)); store.revokeResource(staticResource(n)); } },
@@ -23,11 +33,26 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
-  app.get("/healthz", (_req, res) => { res.json({ ok: true }); });
   const issuer = new URL(cfg.publicUrl);
-  app.use(mcpAuthRouter({ provider, issuerUrl: issuer, baseUrl: issuer, scopesSupported: ["mcp"], resourceName: "MCP gateway" }));
+  const traffic = minuteLimit(600), forms = minuteLimit(60);
+  app.use((req, res, next) => {
+    const form = /^\/(approve|credentials|google\/callback)\/?$/i.test(req.path);
+    const source = req.ip ?? "unknown";
+    res.set("RateLimit-Limit", form ? "60" : "600");
+    if ((form ? forms : traffic)(source)) { res.status(429).json({ error: "rate_limited" }); return; }
+    const { host, origin } = req.headers;
+    if (host !== issuer.host && !localRequest({ host })) { res.status(403).end(); return; }
+    if ((form || req.path.endsWith("/mcp")) && origin !== undefined && origin !== issuer.origin) { res.status(403).end(); return; }
+    next();
+  });
+  app.get("/healthz", (_req, res) => { res.json({ ok: true }); });
+  const limits = () => ({ rateLimit: { store: oauthStore() } });
+  app.use(mcpAuthRouter({
+    provider, issuerUrl: issuer, baseUrl: issuer, scopesSupported: ["mcp"], resourceName: "MCP gateway",
+    clientRegistrationOptions: limits(), authorizationOptions: limits(), tokenOptions: limits(), revocationOptions: limits(),
+  }));
   app.get("/google/callback", provider.handleGoogleCallback);
-  if (!cfg.google) app.post("/approve", express.urlencoded({ extended: false, limit: "4kb" }), provider.handleApproval);
+  app.post("/approve", express.urlencoded({ extended: false, limit: "4kb" }), provider.handleApproval);
   app.post("/credentials", express.urlencoded({ extended: false, limit: "16kb" }), provider.handleCredentials);
   // One router per upstream, built on first use and rebuilt when its manifest changes. A request for a name
   // that is not in the registry (never added, or removed since) falls through to the 404 below.

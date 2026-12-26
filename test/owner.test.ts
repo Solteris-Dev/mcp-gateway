@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -44,8 +44,8 @@ const form = (path: string, fields: Record<string, string>) => fetch(base + path
 const register = (uris: string[], name = "ChatGPT") => fetch(`${base}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: name, redirect_uris: uris, token_endpoint_auth_method: "none" }) });
 const list = (name: string, token: string) => fetch(`${base}/${name}/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
 const idIn = (html: string) => /name="id" value="([^"]+)"/.exec(html)![1];
-async function start(name = "ChatGPT") {
-  const client = (await (await register([CB], name)).json()) as { client_id: string };
+async function start(name = "ChatGPT", registered?: { client_id: string }) {
+  const client = registered ?? (await (await register([CB], name)).json()) as { client_id: string };
   const verifier = randomBytes(32).toString("base64url");
   const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", state: "st", resource: `${base}/one/mcp` });
   const page = await fetch(`${base}/authorize?${q}`, { redirect: "manual" });
@@ -150,15 +150,14 @@ test("clients nobody approved are forgotten after a day; approved ones stay", as
   assert.ok(store.getClient(stay.client.client_id)); assert.equal(store.getClient(go.client.client_id), undefined);
 });
 
-test("a refresh token used twice ends that sign-in, after a minute's grace for apps that double-send", async () => {
+test("a refresh token used twice ends that sign-in immediately", async () => {
   const s = await start();
   const code = new URL((await form("/approve", { id: idIn(s.html), key: ownerKey, decision: "approve" })).headers.get("location")!).searchParams.get("code")!;
   const get = async (f: Record<string, string>) => { const r = await form("/token", { client_id: s.client.client_id, ...f }); return { status: r.status, ...((await r.json()) as { access_token: string; refresh_token: string }) }; };
   const first = await get({ grant_type: "authorization_code", code, code_verifier: s.verifier, redirect_uri: CB });
-  const second = await get({ grant_type: "refresh_token", refresh_token: first.refresh_token });
-  assert.equal((await get({ grant_type: "refresh_token", refresh_token: first.refresh_token })).status, 400);
-  assert.equal((await list("one", second.access_token)).status, 200, "a quick repeat is only refused");
-  store.db.exec("UPDATE tokens SET json = json_set(json, '$.spentAt', json_extract(json, '$.spentAt') - 61) WHERE kind='spent'");
+  const second = await get({ grant_type: "refresh_token", refresh_token: first.refresh_token, resource: `${base}/one/mcp` });
+  assert.equal(second.status, 200);
+  assert.equal((await list("one", second.access_token)).status, 200);
   assert.equal((await get({ grant_type: "refresh_token", refresh_token: first.refresh_token })).status, 400);
   assert.equal((await list("one", second.access_token)).status, 401);
   assert.equal((await get({ grant_type: "refresh_token", refresh_token: second.refresh_token })).status, 400);
@@ -179,7 +178,7 @@ test("disconnecting an app ends its access and refresh tokens together, and only
   assert.equal((await list("one", b.access_token)).status, 200);
 });
 
-test("five wrong keys end the request, and strangers cannot fill the disk", async () => {
+test("five wrong keys end the request and pending and unapproved row counts are capped", async () => {
   let id = idIn((await start()).html);
   for (let i = 0; i < 4; i++) id = idIn(await (await form("/approve", { id, key: "no", decision: "approve" })).text());
   assert.match(await (await form("/approve", { id, key: "no", decision: "approve" })).text(), /Too many/);
@@ -193,6 +192,28 @@ test("five wrong keys end the request, and strangers cannot fill the disk", asyn
   assert.equal(count("pending"), MAX_PENDING);
   store.db.exec("DELETE FROM pending");
   assert.equal(statSync(join(dir, "data", "gateway.db")).mode & 0o077, 0);
+});
+
+test("owner consent shows the full callback, MCP address and scope", async () => {
+  const { html, page } = await start();
+  assert.equal(page.headers.get("referrer-policy"), "same-origin");
+  assert.ok(html.includes(CB));
+  assert.ok(html.includes(`${base}/one/mcp`));
+  assert.match(html, /scope.*mcp/i);
+});
+
+test("disconnecting one grant keeps a second login by the same registered client", async () => {
+  const client = (await (await register([CB])).json()) as { client_id: string };
+  const connect = async () => {
+    const { html, verifier } = await start("ChatGPT", client);
+    const r = await form("/approve", { id: idIn(html), key: ownerKey, decision: "approve" });
+    const code = new URL(r.headers.get("location")!).searchParams.get("code")!;
+    return await (await form("/token", { grant_type: "authorization_code", client_id: client.client_id, code, code_verifier: verifier, resource: `${base}/one/mcp` })).json() as { access_token: string; refresh_token: string };
+  };
+  const a = await connect(), b = await connect();
+  assert.equal((await form("/revoke", { client_id: client.client_id, token: a.refresh_token })).status, 200);
+  assert.equal((await list("one", a.access_token)).status, 401);
+  assert.equal((await list("one", b.access_token)).status, 200);
 });
 
 test("the access command works against a running gateway", async () => {
@@ -214,4 +235,23 @@ test("the access command works against a running gateway", async () => {
   assert.equal((await form("/approve", { id: idIn(html), key: ownerKey, decision: "approve" })).status, 403, "the old key stopped working");
   const again = await start();
   assert.equal((await form("/approve", { id: idIn(again.html), key, decision: "approve" })).status, 302);
+});
+
+test("audit rotation keeps one previous file and starts a private JSON-lines file", () => {
+  const path = join(dir, "data", "audit.log");
+  for (const n of [1, 2]) {
+    writeFileSync(path, String(n));
+    truncateSync(path, 8 * 1024 * 1024);
+    built.audit({ event: "rotation", n });
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).n, n);
+    assert.equal(readFileSync(path + ".1", "utf8")[0], String(n));
+    assert.equal(statSync(path).mode & 0o077, 0);
+  }
+});
+
+test("health traffic has a separate per-source budget from approval forms", async () => {
+  const health = await fetch(base + "/healthz");
+  const approval = await form("/approve", {});
+  assert.equal(health.headers.get("ratelimit-limit"), "600");
+  assert.equal(approval.headers.get("ratelimit-limit"), "60");
 });

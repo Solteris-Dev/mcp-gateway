@@ -1,3 +1,4 @@
+import { googleSignIn } from "./consent.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -69,10 +70,7 @@ async function signIn(resource: string) {
   const verifier = b64(randomBytes(32)), challenge = b64(createHash("sha256").update(verifier).digest());
   const a = new URL(`${base}/authorize`);
   a.search = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", state: "st1", resource, scope: "mcp" }).toString();
-  const r1 = await fetch(a, { redirect: "manual" });
-  assert.equal(r1.status, 302);
-  const r2 = await fetch(r1.headers.get("location")!, { redirect: "manual" }); // fake Google bounces to the gateway callback
-  const r3 = await fetch(r2.headers.get("location")!, { redirect: "manual" });
+  const r3 = await googleSignIn(a);
   return { client, verifier, r3 };
 }
 const exchange = async (client_id: string, code: string, verifier: string, resource: string) =>
@@ -160,10 +158,11 @@ test("authorize refuses an unknown resource", async () => {
 
 test("wrong PKCE verifier is rejected, and a code works once", async () => {
   const resource = `${base}/timeline/mcp`;
-  const { client, r3 } = await signIn(resource);
+  const { client, verifier, r3 } = await signIn(resource);
   const code = new URL(r3.headers.get("location")!).searchParams.get("code")!;
-  assert.notEqual((await exchange(client.client_id, code, b64(randomBytes(32)), resource)).status, 200);
-  assert.notEqual((await exchange(client.client_id, code, b64(randomBytes(32)), resource)).status, 200);
+  assert.equal((await exchange(client.client_id, code, b64(randomBytes(32)), resource)).status, 400);
+  assert.equal((await exchange(client.client_id, code, verifier, resource)).status, 200);
+  assert.equal((await exchange(client.client_id, code, verifier, resource)).status, 400);
 });
 
 test("refresh rotates: the old refresh token stops working", async () => {
@@ -172,8 +171,10 @@ test("refresh rotates: the old refresh token stops working", async () => {
   const r1 = await refresh(t.refresh_token); assert.equal(r1.status, 200);
   const n = (await r1.json()) as { refresh_token: string; access_token: string };
   assert.notEqual(n.refresh_token, t.refresh_token);
-  assert.notEqual((await refresh(t.refresh_token)).status, 200);
-  assert.equal((await rpc("timeline", n.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 200);
+  const read = () => rpc("timeline", n.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.equal((await read()).status, 200);
+  assert.equal((await refresh(t.refresh_token)).status, 400);
+  assert.equal((await read()).status, 401);
 });
 
 test("a Google account that is not on the allowlist is refused and logged", async () => {

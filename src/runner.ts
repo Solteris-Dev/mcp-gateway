@@ -1,3 +1,4 @@
+import { jsonRequest, localRequest } from "./requests.js";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -48,7 +49,6 @@ export function parseEnvFile(text: string): Record<string, string> {
 interface Session { id?: string; transport: StreamableHTTPServerTransport; child: StdioClientTransport; last: number; pending: Map<string | number, number> }
 
 const MAX_BODY = 4 * 1024 * 1024;
-const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 const rpcError = (res: http.ServerResponse, status: number, code: number, message: string) => {
   if (!res.headersSent) res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code, message } }));
@@ -133,10 +133,11 @@ export async function startRunner(opts: RunnerOptions): Promise<Runner> {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (!LOCAL_HOST.test(req.headers.host ?? "")) { res.writeHead(403).end(); return; } // DNS-rebinding guard
+      if (!localRequest(req.headers)) { res.writeHead(403).end(); return; } // DNS-rebinding guard
       const path = (req.url ?? "").split("?")[0];
       if (path === "/healthz" && req.method === "GET") { res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, sessions: sessions.size })); return; }
       if (path !== "/mcp") { res.writeHead(404).end(); return; }
+      if (req.method === "POST" && !jsonRequest(req.headers)) { res.writeHead(415).end(); return; }
       const sid = req.headers["mcp-session-id"] as string | undefined;
       if (sid) {
         const s = sessions.get(sid);

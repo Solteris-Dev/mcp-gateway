@@ -7,7 +7,7 @@ import express from "express";
 import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { canonical, upstreamRouter } from "../src/proxy.js";
 
-let gw: http.Server, up: http.Server, other: http.Server, base: string, live = true, stolen = 0;
+let gw: http.Server, up: http.Server, other: http.Server, base: string, live = true, stolen = 0, lifetime = 60;
 const seen: string[] = [];
 const listen = async (s: http.Server) => { await new Promise<void>((r) => s.listen(0, "127.0.0.1", r)); return `http://127.0.0.1:${(s.address() as AddressInfo).port}`; };
 
@@ -25,7 +25,7 @@ before(async () => {
   const app = express();
   app.use(upstreamRouter({
     name: "x", upstream: { url: await listen(up), headers: { "x-key": "SECRET" }, tools: { deny: ["delete"] } }, resource: "http://gw.test/x/mcp", metadataUrl: "http://gw.test/m", publicAuthServer: "http://gw.test",
-    verifier: { verifyAccessToken: async (token) => { if (!live) throw new InvalidTokenError("revoked"); return { token, clientId: "c", scopes: [], expiresAt: Date.now() / 1000 + 60, resource: new URL("http://gw.test/x/mcp") }; } },
+    verifier: { verifyAccessToken: async (token) => { if (!live) throw new InvalidTokenError("revoked"); return { token, clientId: "c", scopes: [], expiresAt: Date.now() / 1000 + lifetime, resource: new URL("http://gw.test/x/mcp") }; } },
     getCredentials: () => undefined, audit: () => {}, recheckMs: 50,
   }));
   gw = http.createServer(app); base = await listen(gw);
@@ -57,4 +57,17 @@ test("revoking a token ends a stream that is already open", async () => {
   await assert.rejects(r.text());
   assert.ok(Date.now() - t >= 100 && Date.now() - t < 3000);
   live = true;
+});
+
+test("an open stream closes on the verifier's expiry deadline", async () => {
+  lifetime = 0.25;
+  try {
+    const r = await post('{"id":1,"method":"stream"}');
+    assert.equal(r.status, 200);
+    const result = await Promise.race([
+      r.text().then(() => "ended", () => "closed"),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 1200)),
+    ]);
+    assert.equal(result, "closed");
+  } finally { lifetime = 60; }
 });
