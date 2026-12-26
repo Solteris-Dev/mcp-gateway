@@ -3,9 +3,11 @@ import express from "express";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { AskError, Engine, type EngineOptions, type Job } from "./engine.js";
+import { AskError, describeHolds, Engine, type EngineOptions, type Job } from "./engine.js";
 
 const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
+const line = (max: number) => z.string().min(1).max(max).transform((s) => s.replace(/[\p{Cc}\s]+/gu, " ").trim());
+const HOLD = z.object({ who: line(60), why: line(160), model: z.string().max(200).optional() }).strict();
 const text = (t: string, isError = false) => ({ content: [{ type: "text" as const, text: t }], ...(isError ? { isError } : {}) });
 const guard = async (f: () => Promise<string>) => {
   try { return text(await f()); }
@@ -36,7 +38,7 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
     title: "List local models", annotations: { readOnlyHint: true, openWorldHint: false },
     description: "List the models in the user's LM Studio: size, context, whether loaded, and allowed reasoning settings. Call it before the first ask_model, because the keys are specific to this machine.",
   }, () => guard(async () => (await engine.models()).map((m) =>
-    `${m.key} | ${m.sizeGb.toFixed(1)} GB | context up to ${m.maxContext} | ${m.loadedContext ? `LOADED (context ${m.loadedContext})` : "not loaded"} | reasoning: ${m.reasoning.join("/") || "none"}`,
+    `${m.key} | ${m.sizeGb.toFixed(1)} GB | context up to ${m.maxContext} | ${m.loadedContext ? `LOADED (context ${m.loadedContext})` : "not loaded"} | reasoning: ${m.reasoning.join("/") || "none"}${m.loadedContext ? describeHolds(engine.heldBy(m.key)) : ""}`,
   ).join("\n") || "LM Studio has no language models downloaded."));
 
   s.registerTool("ask_model", {
@@ -71,12 +73,13 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
 
   s.registerTool("unload_model", {
     title: "Unload local models", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    description: "Free the user's GPU by unloading a model, or all of them, including ones the user loaded. Use it when the user asks, or to make room for a model they asked for. Nothing is deleted: a model loads again when next asked. Say which ones you unloaded.",
-    inputSchema: { model: z.string().max(200).optional().describe("A key from list_models. Leave out to unload everything") },
+    description: "Free the user's GPU by unloading a model, or all of them, including ones the user loaded. Use it when the user asks, or to make room for a model they asked for. Nothing is deleted: a model loads again when next asked. Say which ones you unloaded. A program on this computer may be holding a model; then this says who and why instead, so tell the user.",
+    inputSchema: { model: z.string().max(200).optional().describe("A key from list_models. Leave out to unload everything"), force: z.boolean().optional().describe("Unload even if a program holds it. Only after the user has heard who holds it and still wants it gone") },
   }, (a) => guard(async () => {
-    const { unloaded, busy } = await engine.unload(a.model);
-    return [unloaded.length ? `Unloaded: ${unloaded.join(", ")}` : busy.length ? "" : "Nothing to unload; it was not loaded.",
-      busy.length ? `Still answering, so left loaded: ${busy.join(", ")}. Call stop_answer first if it should stop.` : ""].filter(Boolean).join("\n");
+    const { unloaded, busy, held } = await engine.unload(a.model, a.force);
+    return [unloaded.length ? `Unloaded: ${unloaded.join(", ")}` : busy.length + held.length ? "" : "Nothing to unload; it was not loaded.",
+      busy.length ? `Still answering, so left loaded: ${busy.join(", ")}. Call stop_answer first if it should stop.` : "",
+      held.length ? `Left loaded, in use by another program: ${held.join(", ")}. If the user still wants it unloaded, call again with force true.` : ""].filter(Boolean).join("\n");
   }));
   return s;
 }
@@ -88,6 +91,19 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
   app.disable("x-powered-by");
   app.use((req, res, next) => { if (LOCAL_HOST.test(req.headers.host ?? "")) next(); else res.status(403).end(); }); // DNS-rebinding guard
   app.get("/healthz", (_req, res) => { res.json({ ok: true }); });
+  // A hold lasts as long as its connection, so a program that crashes lets go by itself. JSON only: a web page cannot
+  // send that here without asking first, and it is never told yes.
+  app.post("/hold", express.json({ limit: "4kb" }), async (req, res) => {
+    const p = HOLD.safeParse(req.body);
+    if (!p.success) { res.status(400).json({ error: 'send JSON: {"who":"my-program","why":"live captions","model":"a key from LM Studio; leave out for whatever is loaded"}' }); return; }
+    let release: () => void;
+    try { release = await engine.hold(p.data); }
+    catch (e) { res.status(e instanceof AskError ? 409 : 500).json({ error: e instanceof AskError ? e.message : "internal error" }); return; }
+    if (res.destroyed) { release(); return; }
+    res.writeHead(200, { "content-type": "application/x-ndjson" }).write('{"held":true}\n');
+    const beat = setInterval(() => res.write("\n"), 30_000); // some HTTP clients give up on a silent connection
+    res.on("close", () => { clearInterval(beat); release(); });
+  });
   app.post("/mcp", express.json({ limit: "4mb" }), async (req, res) => {
     const server = buildServer(engine, opts.waitMs ?? 45_000);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

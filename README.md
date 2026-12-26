@@ -49,6 +49,24 @@ Needs LM Studio 0.4.0 or newer with its local server on. Five tools: `list_model
 - **Freeing the GPU is one request away.** Any connected app may call `unload_model` on any model, yours included. Hide it with the gateway's `tools.deny` if you would rather not.
 - **It stays in its lane.** The models get only the prompt: no files and none of the MCP servers set up in LM Studio.
 
+### Asking not to be interrupted
+
+A program that uses a local model can ask for it to stay loaded, much as `systemd-inhibit` does for sleep. Wrap the command:
+
+```sh
+npm run -s hold -- --model qwen3-4b --why "live captions" -- ./captions.sh
+```
+
+or, from any language, keep one request open for as long as you need the model:
+
+```sh
+curl -N http://127.0.0.1:8096/hold --json '{"who":"captions","why":"live talk","model":"qwen3-4b"}'
+```
+
+The hold ends when the connection does, so a crash can't leave one behind. Leave `model` out to cover whatever is loaded. A model that isn't loaded yet gets its room kept free.
+
+A hold is a request, not a lock. `unload_model` reports who is holding the model and why, and unloads it anyway if called again with `force`. Only this server knows about holds: LM Studio's own app, `lms unload` and other programs don't look at them. Questions may still be sent to a held model, which can slow it down.
+
 Answers live in memory for 2 hours and are lost on restart. LM Studio itself also keeps the conversation, so follow-ups work.
 
 Settings, from the environment: `PORT` (8096), `LMSTUDIO_URL`, `LMSTUDIO_API_KEY` (if LM Studio requires a token), `LMSTUDIO_MAX_GB` (26: total model file size it may load up to), `LMSTUDIO_CONTEXT` (16384), `LMSTUDIO_IDLE_MINUTES` (10).

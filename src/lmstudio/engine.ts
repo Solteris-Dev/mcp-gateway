@@ -38,10 +38,14 @@ interface RawModel {
   capabilities?: { vision?: boolean; reasoning?: { allowed_options?: string[] } };
 }
 
+/** A local program's request to leave a model loaded. Without a model it covers whatever is loaded. */
+export interface Hold { who: string; why: string; model?: string; since: number }
+
 /** An error whose message is meant for the asking model: it says what to do next. */
 export class AskError extends Error {}
 
 const GB = 1e9;
+export const describeHolds = (hs: Hold[]) => (hs.length ? ` [held by ${hs.map((h) => `${h.who}: ${h.why}, ${Math.round((Date.now() - h.since) / 60_000)} min`).join("; ")}]` : "");
 const ended = (j: Job) => j.status === "done" || j.status === "failed" || j.status === "stopped";
 
 export class Engine {
@@ -49,6 +53,7 @@ export class Engine {
   private aborts = new Map<string, AbortController>();
   private waiters = new Map<string, Set<() => void>>();
   private own = new Set<string>();
+  private holds = new Set<Hold>();
   private tail: Promise<void> = Promise.resolve();
   private idleTimer?: NodeJS.Timeout;
   private o: Required<Omit<EngineOptions, "apiKey">> & { apiKey?: string };
@@ -90,6 +95,20 @@ export class Engine {
       reasoning: m.capabilities?.reasoning?.allowed_options ?? [],
     }));
   }
+
+  /** Ask that a model stay loaded until the returned function is called. A model not loaded yet gets its room kept free. */
+  async hold(h: Omit<Hold, "since">): Promise<() => void> {
+    if (this.holds.size >= 50) throw new AskError("50 holds are already open; something is not closing its connections.");
+    if (h.model !== undefined) {
+      const known = await this.raw();
+      if (!known.some((m) => m.key === h.model)) throw new AskError(`No model '${h.model}' here. Use one of: ${known.map((m) => m.key).join(", ")}`);
+    }
+    const hold = { ...h, since: Date.now() };
+    this.holds.add(hold);
+    return () => { if (this.holds.delete(hold)) this.startIdleTimer(); };
+  }
+
+  heldBy(key: string): Hold[] { return [...this.holds].filter((h) => h.model === undefined || h.model === key); }
 
   /** Put a question in the queue. Throws an AskError when it could never run, so the caller hears at once. */
   async ask(ask: Ask): Promise<Job> {
@@ -171,9 +190,14 @@ export class Engine {
     } finally {
       clearTimeout(limit);
       this.aborts.delete(job.id);
-      this.idleTimer = setTimeout(() => { this.tail = this.tail.then(() => this.unloadOwn()); }, this.o.idleMs);
-      this.idleTimer.unref();
+      this.startIdleTimer();
     }
+  }
+
+  private startIdleTimer() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => { this.tail = this.tail.then(() => this.unloadOwn()); }, this.o.idleMs);
+    this.idleTimer.unref();
   }
 
   /** Use the model if it is loaded; otherwise make room by unloading only what this server loaded itself. */
@@ -183,11 +207,15 @@ export class Engine {
     if (!target) throw new AskError(`Model '${key}' is no longer in LM Studio.`);
     const ready = target.loaded_instances?.[0];
     if (ready) return ready.id;
-    const kept = models.flatMap((m) => (m.loaded_instances ?? []).filter((i) => !this.own.has(i.id)).map(() => m));
+    const kept = models.flatMap((m) => {
+      if (m === target) return [];
+      const stay = (m.loaded_instances ?? []).filter((i) => !this.own.has(i.id) || this.heldBy(m.key).length);
+      return stay.length ? stay.map(() => m) : [...this.holds].some((h) => h.model === m.key) ? [m] : [];
+    });
     const total = (kept.reduce((n, m) => n + (m.size_bytes ?? 0), 0) + (target.size_bytes ?? 0)) / GB;
     if (total > this.o.maxLoadedGb) {
       throw new AskError(kept.length
-        ? `'${key}' does not fit next to what the user has loaded (${kept.map((m) => m.key).join(", ")}), which is never unloaded automatically. Ask one of those instead, or free the GPU with unload_model and ask again.`
+        ? `'${key}' does not fit next to what is loaded or held (${kept.map((m) => m.key + describeHolds(this.heldBy(m.key))).join(", ")}), which is never unloaded automatically. Ask one of those instead, or free the GPU with unload_model and ask again.`
         : `'${key}' (${total.toFixed(1)} GB) is over this server's ${this.o.maxLoadedGb} GB limit. Pick a smaller model.`);
     }
     await this.unloadOwn();
@@ -199,25 +227,31 @@ export class Engine {
   }
 
   /**
+   * Holds are requests, so `force` overrides them; it is for when the user said so.
    * Unload one model, or every model, whoever loaded it. Open to every caller on purpose: loading it again is cheap.
    * Only a model that is answering one of this server's questions is left alone.
    */
-  async unload(key?: string): Promise<{ unloaded: string[]; busy: string[] }> {
+  async unload(key?: string, force = false): Promise<{ unloaded: string[]; busy: string[]; held: string[] }> {
     const models = await this.raw();
     if (key !== undefined && !models.some((m) => m.key === key)) throw new AskError(`No model '${key}' here. Loaded now: ${models.filter((m) => m.loaded_instances?.length).map((m) => m.key).join(", ") || "none"}`);
     const active = [...this.jobs.values()].find((j) => j.status === "loading" || j.status === "running");
-    const unloaded: string[] = [], busy: string[] = [];
+    const unloaded: string[] = [], busy: string[] = [], held: string[] = [];
     for (const m of models) {
       if (!m.loaded_instances?.length || (key !== undefined && m.key !== key)) continue;
       if (active?.ask.model === m.key) { busy.push(`${m.key} (answer_id ${active.id})`); continue; }
+      const holds = this.heldBy(m.key);
+      if (holds.length && !force) { held.push(m.key + describeHolds(holds)); continue; }
       for (const i of m.loaded_instances) { await this.api("models/unload", { instance_id: i.id }); this.own.delete(i.id); }
       unloaded.push(m.key);
     }
-    return { unloaded, busy };
+    return { unloaded, busy, held };
   }
 
-  private async unloadOwn(): Promise<void> {
+  private async unloadOwn(closing = false): Promise<void> {
+    const keyOf = new Map<string, string>();
+    if (this.own.size && this.holds.size && !closing) for (const m of await this.raw().catch(() => [])) for (const i of m.loaded_instances ?? []) keyOf.set(i.id, m.key);
     for (const id of [...this.own]) {
+      if (this.holds.size && !closing && this.heldBy(keyOf.get(id) ?? id).length) continue;
       this.own.delete(id);
       await this.api("models/unload", { instance_id: id }).catch((e) => this.o.log(`lmstudio: could not unload ${id}: ${(e as Error).message}`));
     }
@@ -263,6 +297,6 @@ export class Engine {
     for (const j of this.jobs.values()) if (!ended(j)) this.stop(j.id);
     await this.tail;
     clearTimeout(this.idleTimer);
-    await this.unloadOwn();
+    await this.unloadOwn(true);
   }
 }

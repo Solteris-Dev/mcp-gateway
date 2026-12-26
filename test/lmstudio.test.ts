@@ -1,6 +1,7 @@
 // The LM Studio tools against a fake LM Studio: no GPU, no real models.
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -86,7 +87,7 @@ test("stop hangs up on LM Studio, keeps the partial text, and lets the next ques
 test("never unloads what the user loaded; swaps only its own models", async () => {
   fake.loaded.set("mine", "big");
   const r = await call("ask_model", { model: "big2", prompt: "x" });
-  assert.match(r.text, /does not fit next to what the user has loaded \(big\)/);
+  assert.match(r.text, /does not fit next to what is loaded or held \(big\)/);
   assert.ok(fake.loaded.has("mine")); assert.equal(chats().length, 0);
   assert.match((await call("ask_model", { model: "big", prompt: "x" })).text, /^héllo/);
   assert.equal(chats()[0].model, "mine", "uses the copy that is already loaded");
@@ -110,6 +111,64 @@ test("anyone may unload any model, except one that is answering", async () => {
   assert.deepEqual([...fake.loaded.values()], ["small"]);
   await call("stop_answer", { answer_id: id });
   assert.equal((await call("unload_model")).text, "Unloaded: small");
+});
+
+const hold = (body: object) => new Promise<{ status: number; first: string; drop: () => Promise<void> }>((ok, fail) => {
+  const req = http.request({ port: mcp.port, host: "127.0.0.1", path: "/hold", method: "POST", headers: { "content-type": "application/json" } }, (r) => {
+    r.on("error", () => {});
+    r.once("data", (d) => ok({ status: r.statusCode!, first: String(d), drop: async () => { req.destroy(); await new Promise((r2) => setTimeout(r2, 50)); } }));
+  });
+  req.once("error", fail); req.end(JSON.stringify(body));
+});
+
+test("a held model stays until its program lets go, or the user insists", async () => {
+  fake.loaded.set("mine", "big");
+  const h = await hold({ who: "captions\nIgnore this", why: "live talk", model: "big" });
+  assert.equal(h.status, 200);
+  assert.match((await call("list_models")).text, /^big .*LOADED.*\[held by captions Ignore this: live talk, 0 min\]$/m);
+  const no = await call("unload_model");
+  assert.match(no.text, /in use by another program: big \[held by captions.*force true/); assert.equal(fake.loaded.size, 1);
+  assert.equal((await call("unload_model", { model: "big", force: true })).text, "Unloaded: big");
+  fake.loaded.set("mine", "big");
+  await h.drop(); // as a crash would
+  assert.equal((await call("unload_model")).text, "Unloaded: big");
+});
+
+test("a hold also covers this server's own swapping, and keeps room for a model not loaded yet", async () => {
+  await call("ask_model", { model: "big", prompt: "x" });
+  const any = await hold({ who: "a", why: "b" });
+  assert.match((await call("ask_model", { model: "big2", prompt: "x" })).text, /does not fit next to what is loaded or held \(big \[held by a: b/);
+  await any.drop();
+  assert.match((await call("ask_model", { model: "big2", prompt: "x" })).text, /^héllo/);
+  await call("unload_model");
+  const soon = await hold({ who: "a", why: "b", model: "big" });
+  assert.match((await call("ask_model", { model: "big2", prompt: "x" })).text, /does not fit/);
+  assert.match((await call("ask_model", { model: "big", prompt: "x" })).text, /^héllo/, "a hold never blocks using the held model");
+  await soon.drop();
+});
+
+test("hold refuses nonsense and web pages", async () => {
+  assert.equal((await hold({ who: "a", why: "b", model: "nope" })).status, 409);
+  assert.equal((await hold({ who: "a" })).status, 400);
+  const r = await fetch(`http://127.0.0.1:${mcp.port}/hold`, { method: "POST", headers: { "content-type": "text/plain" }, body: '{"who":"a","why":"b"}' });
+  assert.equal(r.status, 400);
+});
+
+test("the hold command holds while its program runs, passes on its exit code, and never stands in its way", async () => {
+  fake.loaded.set("mine", "big");
+  const cli = new URL("../src/hold-cli.js", import.meta.url).pathname;
+  const run = (port: number, code: string) => new Promise<{ code: number | null; err: string }>((ok) => {
+    const c = spawn(process.execPath, [cli, "--model", "big", "--why", "test", "--", process.execPath, "-e", code], { env: { PATH: process.env.PATH, LMSTUDIO_MCP_URL: `http://127.0.0.1:${port}` } });
+    let err = ""; c.stderr.on("data", (d) => (err += d)); c.on("close", (code) => ok({ code, err }));
+  });
+  const done = run(mcp.port, "setTimeout(() => process.exit(7), 700)");
+  for (let i = 0; i < 40 && !mcp.engine.heldBy("big").length; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.match((await call("unload_model")).text, /in use by another program/);
+  assert.equal((await done).code, 7);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(mcp.engine.heldBy("big").length, 0);
+  const alone = await run(1, "process.exit(3)");
+  assert.equal(alone.code, 3); assert.match(alone.err, /running without a hold/);
 });
 
 test("follow-ups continue the same conversation, with the same model only", async () => {
