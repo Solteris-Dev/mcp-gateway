@@ -35,7 +35,8 @@ export interface Config {
   port: number;
   host: string;
   dataDir: string;
-  google: { clientId: string; clientSecret: string; authUrl?: string; tokenUrl?: string };
+  /** Sign in with Google. Leave it out to approve apps with the owner key instead (see owner.ts). */
+  google?: { clientId: string; clientSecret: string; authUrl?: string; tokenUrl?: string };
   /** Only these Google accounts can sign in. Lowercase. Kept in config.json, never in git. */
   allowedEmails: string[];
   allowedRedirectUris: string[];
@@ -47,7 +48,16 @@ export interface Config {
   upstreamsDir?: string;
 }
 
-export const DEFAULT_REDIRECTS = ["https://claude.ai/api/mcp/auth_callback"];
+export const DEFAULT_REDIRECTS = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback", "https://chatgpt.com/connector/oauth/*"];
+
+/** Exact match, or for an entry ending in "/*" exactly one more path segment on the same origin, with no query. */
+export function redirectAllowed(allowed: string[], uri: string): boolean {
+  return allowed.some((a) => {
+    if (!a.endsWith("/*")) return a === uri;
+    const base = a.slice(0, -1);
+    return uri.startsWith(base) && /^[A-Za-z0-9_-]+$/.test(uri.slice(base.length));
+  });
+}
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
@@ -55,8 +65,11 @@ export function parseConfig(raw: unknown): Config {
   const c = raw as Partial<Config>;
   const fail = (m: string): never => { throw new Error(`config: ${m}`); };
   if (!c.publicUrl || !/^https?:\/\//.test(c.publicUrl) || c.publicUrl.endsWith("/")) fail("publicUrl must be an origin without trailing slash");
-  if (!c.google?.clientId || !c.google?.clientSecret) fail("google.clientId and google.clientSecret are required");
-  if (!c.allowedEmails?.length) fail("allowedEmails must list at least one account");
+  if (c.google !== undefined) {
+    if (!c.google?.clientId || !c.google?.clientSecret) fail("google needs clientId and clientSecret (leave google out to use the owner key)");
+    if (!c.allowedEmails?.length) fail("allowedEmails must list at least one account");
+  } else if (c.allowedEmails?.length) fail("allowedEmails only works with google");
+  for (const u of c.allowedRedirectUris ?? []) if (typeof u !== "string" || !/^https?:\/\/[^/*@\s]+\/([^*\s]*\/)?(\*|[^*\s]*)$/.test(u)) fail(`allowedRedirectUris: '${String(u)}' must be a full URL; a * may only stand for the last path segment`);
   if (!c.dataDir) fail("dataDir is required");
   const upstreams = c.upstreams ?? {};
   for (const [name, u] of Object.entries(upstreams)) validateUpstream(name, u, `config: upstream '${name}'`);
@@ -66,8 +79,8 @@ export function parseConfig(raw: unknown): Config {
     port: c.port ?? 8092,
     host: c.host ?? "127.0.0.1",
     dataDir: c.dataDir!,
-    google: c.google as Config["google"],
-    allowedEmails: c.allowedEmails!.map((e) => e.toLowerCase()),
+    google: c.google,
+    allowedEmails: (c.allowedEmails ?? []).map((e) => e.toLowerCase()),
     allowedRedirectUris: c.allowedRedirectUris ?? DEFAULT_REDIRECTS,
     accessTokenTtlSec: c.accessTokenTtlSec ?? 3600,
     refreshTokenTtlSec: c.refreshTokenTtlSec ?? 60 * 60 * 24 * 30,

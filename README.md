@@ -1,5 +1,50 @@
 # mcp-gateway
 
+A gateway that lets AI apps (Claude, ChatGPT, scripts, other machines) use selected MCP servers on your own computer, without opening the computer to the internet in general.
+
+This is a fork of [kyle-nahrgang/mcp-gateway](https://github.com/kyle-nahrgang/mcp-gateway), which does the hard part. The fork adds:
+
+- **Sign-in without Google.** Leave `google` out of the config, and an app that connects with OAuth gets an approval page that asks for your *owner key*.
+- **Device tokens** for anything that can send an `Authorization: Bearer` header. Each opens one MCP, expires, and can be revoked on its own.
+- **ChatGPT's callback** is allowed by default next to Claude's.
+- **An optional LM Studio MCP**, so other agents can hand questions to your local models. It is a separate program and off unless you start it.
+
+## Quick start (no Google account)
+
+```sh
+npm ci && npm run build && npm test
+mkdir -p -m 700 ~/.config/mcp-gateway ~/.local/share/mcp-gateway
+cp config.owner.example.json ~/.config/mcp-gateway/config.json   # edit the paths
+export GATEWAY_CONFIG=~/.config/mcp-gateway/config.json
+npm run -s access -- owner-key                     # for apps that sign in with OAuth
+npm run -s access -- token add phone lmstudio      # for apps that take a token
+npm run -s access -- token list
+npm run -s access -- token revoke phone
+```
+
+Both secrets are shown once and stored only as hashes. `deploy/mcp-gateway.service` and `deploy/lmstudio-mcp.service` run the two parts; both listen on loopback only until you put a tunnel in front (step 5 below).
+
+Device tokens keep working when `publicUrl` changes; OAuth sign-ins do not. Removing an MCP ends its tokens for good.
+
+## The LM Studio MCP (optional)
+
+The gateway neither starts nor needs it. To turn it on, install `deploy/lmstudio-mcp.service` and list it under `upstreams`, as `config.owner.example.json` does; to do without, skip both.
+
+Needs LM Studio 0.4.0 or newer with its local server on. Five tools: `list_models`, `ask_model`, `get_answer`, `stop_answer`, `unload_model`.
+
+- **Slow answers are fine.** After 45 seconds `ask_model` returns an id, and `get_answer` picks the answer up later, even from a new connection.
+- **It shares the GPU politely.** One question at a time. It never unloads a model you loaded on its own initiative, swaps only its own, and unloads those after 10 idle minutes.
+- **Freeing the GPU is one request away.** Any connected app may call `unload_model` on any model, yours included. Hide it with the gateway's `tools.deny` if you would rather not.
+- **It stays in its lane.** The models get only the prompt: no files and none of the MCP servers set up in LM Studio.
+
+Answers live in memory for 2 hours and are lost on restart. LM Studio itself also keeps the conversation, so follow-ups work.
+
+Settings, from the environment: `PORT` (8096), `LMSTUDIO_URL`, `LMSTUDIO_API_KEY` (if LM Studio requires a token), `LMSTUDIO_MAX_GB` (26: total model file size it may load up to), `LMSTUDIO_CONTEXT` (16384), `LMSTUDIO_IDLE_MINUTES` (10).
+
+---
+
+The rest is the original README, written for the author's own host. `google` and `allowedEmails` are now optional, and the callback list is longer; everything else applies.
+
 An OAuth gateway that lets claude.ai (web, phone, desktop) use selected MCP servers running on node1, without opening node1 to the internet in general.
 
 ```

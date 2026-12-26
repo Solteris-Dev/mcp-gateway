@@ -1,0 +1,172 @@
+// Sign-in without Google: the owner-key approval page, and device tokens.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { parseConfig, redirectAllowed, DEFAULT_REDIRECTS } from "../src/config.js";
+import { buildApp } from "../src/app.js";
+import { newDeviceToken, newOwnerKey, STATIC_PREFIX } from "../src/owner.js";
+import { sha256, type Store } from "../src/store.js";
+import { freePort } from "./host.js";
+
+const CB = "https://chatgpt.com/connector/oauth/abc_123";
+let gw: http.Server, upstream: http.Server, base: string, dir: string, store: Store, ownerKey: string, built: ReturnType<typeof buildApp>;
+let reached = 0;
+
+before(async () => {
+  const [gp, up] = [await freePort(), await freePort()];
+  base = `http://127.0.0.1:${gp}`;
+  dir = mkdtempSync(join(tmpdir(), "gw-owner-"));
+  mkdirSync(join(dir, "upstreams.d"));
+  upstream = http.createServer((req, res) => {
+    reached++;
+    let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(b).id, result: { tools: [{ name: "a" }, { name: "b" }] } })));
+  });
+  await new Promise<void>((r) => upstream.listen(up, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${up}/mcp`;
+  const raw = { publicUrl: base, port: gp, dataDir: join(dir, "data"), upstreams: { one: { url, title: "One <b>", tools: { deny: ["b"] } }, two: { url } } };
+  writeFileSync(join(dir, "config.json"), JSON.stringify(raw));
+  writeFileSync(join(dir, "upstreams.d", "three.json"), JSON.stringify({ url }));
+  built = buildApp({ ...parseConfig(raw), upstreamsDir: join(dir, "upstreams.d") }, { log: () => {} });
+  store = built.store;
+  ownerKey = newOwnerKey(store);
+  gw = built.app.listen(gp, "127.0.0.1") as http.Server;
+  await new Promise((r) => gw.once("listening", r));
+});
+after(() => { gw.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+
+const form = (path: string, fields: Record<string, string>) => fetch(base + path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields), redirect: "manual" });
+const register = (uris: string[], name = "ChatGPT") => fetch(`${base}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: name, redirect_uris: uris, token_endpoint_auth_method: "none" }) });
+const list = (name: string, token: string) => fetch(`${base}/${name}/mcp`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+const idIn = (html: string) => /name="id" value="([^"]+)"/.exec(html)![1];
+async function start(name = "ChatGPT") {
+  const client = (await (await register([CB], name)).json()) as { client_id: string };
+  const verifier = randomBytes(32).toString("base64url");
+  const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", state: "st", resource: `${base}/one/mcp` });
+  const page = await fetch(`${base}/authorize?${q}`, { redirect: "manual" });
+  return { client, verifier, page, html: await page.text() };
+}
+
+test("approving with the owner key signs an app in, for the one MCP it asked for", async () => {
+  const { client, verifier, page, html } = await start("<script>x</script>");
+  assert.equal(page.status, 200);
+  assert.ok(!html.includes("<script>") && !html.includes("One <b>"), "names from outside are escaped");
+  assert.match(html, /chatgpt\.com/);
+  const csp = page.headers.get("content-security-policy")!;
+  assert.match(csp, /form-action 'self' https:\/\/chatgpt\.com;/); // browsers block the final redirect without it
+  assert.match(csp, /frame-ancestors 'none'/);
+  const r = await form("/approve", { id: idIn(html), key: ownerKey, decision: "approve" });
+  assert.equal(r.status, 302);
+  const back = new URL(r.headers.get("location")!);
+  assert.equal(back.origin + back.pathname, CB); assert.equal(back.searchParams.get("state"), "st");
+  const t = (await (await form("/token", { grant_type: "authorization_code", client_id: client.client_id, code: back.searchParams.get("code")!, code_verifier: verifier, redirect_uri: CB })).json()) as { access_token: string };
+  assert.equal((await list("one", t.access_token)).status, 200);
+  assert.equal((await list("two", t.access_token)).status, 401);
+});
+
+test("a wrong or missing key never yields a code, and each page works once", async () => {
+  const { html } = await start();
+  const first = idIn(html);
+  const bad = await form("/approve", { id: first, key: "nope", decision: "approve" });
+  assert.equal(bad.status, 403); assert.equal(bad.headers.get("location"), null);
+  const next = idIn(await bad.text());
+  assert.equal((await form("/approve", { id: first, key: ownerKey, decision: "approve" })).status, 400, "the first id is spent");
+  assert.equal((await form("/approve", { id: next, decision: "approve" })).status, 403);
+  assert.equal((await form("/approve", { id: "x".repeat(32), key: ownerKey, decision: "approve" })).status, 400);
+});
+
+test("refusing sends the app an error and no code", async () => {
+  const { html } = await start();
+  const loc = new URL((await form("/approve", { id: idIn(html), decision: "deny" })).headers.get("location")!);
+  assert.equal(loc.searchParams.get("error"), "access_denied"); assert.equal(loc.searchParams.get("code"), null);
+});
+
+test("the approval step cannot be skipped through the credentials form", async () => {
+  const { html } = await start();
+  assert.equal((await form("/credentials", { id: idIn(html), username: "a" })).status, 400);
+});
+
+test("without an owner key nothing can be approved", async () => {
+  const hash = store.getSetting("owner_key_hash")!;
+  store.db.exec("DELETE FROM settings");
+  try { for (const key of ["", "undefined", ownerKey]) { const s = await start(); assert.equal((await form("/approve", { id: idIn(s.html), key, decision: "approve" })).status, 403); } }
+  finally { store.putSetting("owner_key_hash", hash); }
+});
+
+test("callback patterns match one plain segment on the same origin and nothing else", async () => {
+  const ok = (u: string) => redirectAllowed(DEFAULT_REDIRECTS, u);
+  assert.ok(ok(CB)); assert.ok(ok("https://claude.ai/api/mcp/auth_callback"));
+  for (const u of ["https://chatgpt.com/connector/oauth/", "https://chatgpt.com/connector/oauth/../../evil", "https://chatgpt.com/connector/oauth/a/b", "https://chatgpt.com/connector/oauth/a?next=https://evil.test", "https://chatgpt.com/connector/oauth/a%2f", "https://chatgpt.com.evil.test/connector/oauth/a", "http://chatgpt.com/connector/oauth/a", "https://claude.ai/api/mcp/auth_callback/x"]) assert.ok(!ok(u), u);
+  assert.equal((await register(["https://evil.test/cb"])).status, 400);
+  assert.equal((await register([CB, "https://evil.test/cb"])).status, 400);
+  const c = { publicUrl: "https://x.test", dataDir: "/tmp/x" };
+  for (const u of ["https://*/cb", "https://x.test*", "https://x.test/a*", "https://x.test/*/cb", "*"]) assert.throws(() => parseConfig({ ...c, allowedRedirectUris: [u] }), /allowedRedirectUris/, u);
+  parseConfig({ ...c, allowedRedirectUris: ["https://x.test/*", "https://x.test/a/*", "https://x.test/cb"] });
+});
+
+test("config: allowedEmails without google is an error, not a silent change of who may sign in", () => {
+  assert.throws(() => parseConfig({ publicUrl: "https://x.test", dataDir: "/tmp/x", allowedEmails: ["a@b.c"] }), /only works with google/);
+});
+
+test("a device token opens one MCP, keeps its tool policy, and dies on revoke", async () => {
+  const token = newDeviceToken(store, "phone", "one", 7);
+  const r = await list("one", token);
+  assert.equal(r.status, 200);
+  assert.deepEqual(((await r.json()) as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name), ["a"]);
+  const before = reached;
+  assert.equal((await list("two", token)).status, 401);
+  assert.equal((await list("one", token + "x")).status, 401);
+  assert.equal(reached, before, "refused requests never reach the MCP");
+  assert.equal((await form("/token", { grant_type: "refresh_token", client_id: "x", refresh_token: token })).ok, false);
+  assert.match(readFileSync(join(dir, "data", "audit.log"), "utf8"), /"email":"device:phone"/);
+  const atRest = readFileSync(join(dir, "data", "gateway.db")).toString("latin1") + readFileSync(join(dir, "data", "audit.log"), "utf8");
+  assert.ok(!atRest.includes(token) && !atRest.includes(ownerKey), "neither secret is stored readable");
+  assert.throws(() => newDeviceToken(store, "phone", "one", 7), /already has a token/);
+  assert.equal(store.deleteStatic("device:phone"), 1);
+  assert.equal((await list("one", token)).status, 401);
+});
+
+test("a device token expires, and removing its MCP ends it for good", async () => {
+  const token = newDeviceToken(store, "old", "one", 1);
+  store.db.prepare("UPDATE tokens SET expires=1 WHERE hash=?").run(sha256(token));
+  assert.equal((await list("one", token)).status, 401);
+  const three = newDeviceToken(store, "tv", "three", 1), file = join(dir, "upstreams.d", "three.json"), text = readFileSync(file, "utf8");
+  assert.equal((await list("three", three)).status, 200);
+  rmSync(file); built.registry.reload();
+  writeFileSync(file, text); built.registry.reload();
+  assert.equal((await list("three", three)).status, 401);
+});
+
+test("clients nobody approved are forgotten after a day; approved ones stay", async () => {
+  const stay = await start(), go = await start();
+  await form("/approve", { id: idIn(stay.html), key: ownerKey, decision: "approve" });
+  store.db.exec("UPDATE clients SET created = created - 90000");
+  store.sweep();
+  assert.ok(store.getClient(stay.client.client_id)); assert.equal(store.getClient(go.client.client_id), undefined);
+});
+
+test("the access command works against a running gateway", async () => {
+  const run = async (...a: string[]) => {
+    try { return { code: 0, ...(await promisify(execFile)(process.execPath, [new URL("../src/access-cli.js", import.meta.url).pathname, ...a], { env: { PATH: process.env.PATH, GATEWAY_CONFIG: join(dir, "config.json") } })) }; }
+    catch (e) { return e as { code: number; stdout: string; stderr: string }; }
+  };
+  const made = await run("token", "add", "laptop", "two", "--days", "3");
+  const token = made.stdout.trim();
+  assert.ok(token.startsWith(STATIC_PREFIX)); assert.ok(!made.stderr.includes(token));
+  assert.equal((await list("two", token)).status, 200);
+  assert.match((await run("token", "list")).stdout, /^laptop\ttwo\texpires /);
+  assert.match((await run("token", "add", "x", "nope")).stderr, /no MCP named 'nope'/);
+  assert.equal((await run("token", "add", "x", "two", "--day", "3")).code, 1, "a mistyped flag must not fall back to 90 days");
+  assert.equal((await run("token", "revoke", "laptop")).code, 0);
+  assert.equal((await list("two", token)).status, 401);
+  const key = (await run("owner-key")).stdout.trim();
+  const { html } = await start();
+  assert.equal((await form("/approve", { id: idIn(html), key: ownerKey, decision: "approve" })).status, 403, "the old key stopped working");
+  const again = await start();
+  assert.equal((await form("/approve", { id: idIn(again.html), key, decision: "approve" })).status, 302);
+});

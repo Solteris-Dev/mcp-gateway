@@ -13,7 +13,9 @@
   "scripts": {
     "build": "tsc -p .",
     "test": "tsc -p . && node --test --test-timeout=60000 \"dist/test/*.test.js\"",
-    "start": "node dist/src/main.js"
+    "start": "node dist/src/main.js",
+    "access": "node --disable-warning=ExperimentalWarning dist/src/access-cli.js",
+    "lmstudio": "node dist/src/lmstudio-cli.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

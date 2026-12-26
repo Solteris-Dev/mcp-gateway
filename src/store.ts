@@ -7,9 +7,9 @@ export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex"
 export const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
 const now = () => Math.floor(Date.now() / 1000);
 
-export interface Pending { id: string; clientId: string; redirectUri: string; codeChallenge: string; state?: string; scopes: string[]; resource: string; nonce: string; expiresAt: number; email?: string }
+export interface Pending { id: string; clientId: string; redirectUri: string; codeChallenge: string; state?: string; scopes: string[]; resource: string; nonce: string; expiresAt: number; email?: string; awaitingOwner?: boolean }
 export interface Code { clientId: string; redirectUri: string; codeChallenge: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string }
-export interface TokenRow { kind: "access" | "refresh"; clientId: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string }
+export interface TokenRow { kind: "access" | "refresh" | "static"; clientId: string; scopes: string[]; resource: string; email: string; expiresAt: number; credId?: string }
 
 export class Store {
   db: DatabaseSync;
@@ -20,17 +20,23 @@ export class Store {
     const keyPath = join(dir, "secret.key");
     if (!existsSync(keyPath)) writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
     this.key = readFileSync(keyPath);
+    this.db.exec("PRAGMA busy_timeout = 3000"); // the token command writes to the same file while the gateway runs
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS approved_clients (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, json TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, json TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS codes (hash TEXT PRIMARY KEY, json TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS secrets (id TEXT PRIMARY KEY, blob TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, json TEXT NOT NULL, expires INTEGER NOT NULL);
     `);
+    this.db.exec("INSERT OR IGNORE INTO approved_clients SELECT DISTINCT client_id FROM tokens WHERE kind != 'static'"); // sign-ins from before this table
   }
   sweep() {
     const t = now();
     for (const tbl of ["pending", "codes", "tokens"]) this.db.prepare(`DELETE FROM ${tbl} WHERE expires < ?`).run(t);
+    // Anyone may register a client; one that nobody approved within a day is only clutter.
+    this.db.prepare("DELETE FROM clients WHERE created < ? AND id NOT IN (SELECT id FROM approved_clients)").run(t - 86_400);
     // credentials nobody's tokens refer to any more (grace period covers the gap between the form and the token exchange)
     this.db.prepare("DELETE FROM secrets WHERE created < ? AND NOT EXISTS (SELECT 1 FROM tokens WHERE json_extract(tokens.json,'$.credId') = secrets.id) AND NOT EXISTS (SELECT 1 FROM codes WHERE json_extract(codes.json,'$.credId') = secrets.id)").run(t - 900);
   }
@@ -61,6 +67,12 @@ export class Store {
   }
   getClient(id: string) { const r = this.db.prepare("SELECT json FROM clients WHERE id=?").get(id) as { json: string } | undefined; return r ? JSON.parse(r.json) : undefined; }
   putClient(id: string, c: unknown) { this.db.prepare("INSERT OR REPLACE INTO clients VALUES (?,?,?)").run(id, JSON.stringify(c), now()); }
+  approveClient(id: string) { this.db.prepare("INSERT OR IGNORE INTO approved_clients VALUES (?)").run(id); }
+  getSetting(name: string): string | undefined { return (this.db.prepare("SELECT value FROM settings WHERE name=?").get(name) as { value: string } | undefined)?.value; }
+  putSetting(name: string, value: string) { this.db.prepare("INSERT OR REPLACE INTO settings VALUES (?,?)").run(name, value); }
+  /** Device tokens, newest last. Only their hashes are stored, so they are listed by label. */
+  staticTokens(): TokenRow[] { return (this.db.prepare("SELECT json FROM tokens WHERE kind='static' AND expires>=? ORDER BY rowid").all(now()) as { json: string }[]).map((r) => JSON.parse(r.json)); }
+  deleteStatic(clientId: string): number { return Number(this.db.prepare("DELETE FROM tokens WHERE kind='static' AND client_id=?").run(clientId).changes); }
   putPending(p: Pending) { this.db.prepare("INSERT INTO pending VALUES (?,?,?)").run(p.id, JSON.stringify(p), p.expiresAt); }
   takePending(id: string): Pending | undefined {
     const r = this.db.prepare("SELECT json FROM pending WHERE id=? AND expires>=?").get(id, now()) as { json: string } | undefined;
@@ -87,5 +99,6 @@ export class Store {
     this.db.prepare("DELETE FROM pending WHERE json_extract(json,'$.resource') = ?").run(resource);
     for (const { c } of creds) this.db.prepare("DELETE FROM secrets WHERE id=?").run(c);
   }
+  close() { this.db.close(); }
   revokeClient(clientId: string) { this.db.prepare("DELETE FROM tokens WHERE client_id=?").run(clientId); }
 }

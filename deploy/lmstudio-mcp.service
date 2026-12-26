@@ -1,0 +1,17 @@
+[Unit]
+Description=LM Studio MCP (questions for local models, loopback only)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/workspace/mcp-gateway
+# Optional settings such as LMSTUDIO_API_KEY; keep the file mode 600.
+EnvironmentFile=-%h/.config/mcp-gateway/lmstudio.env
+ExecStart=/usr/bin/env node dist/src/lmstudio-cli.js
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=default.target

@@ -7,6 +7,7 @@ import { Registry } from "./registry.js";
 import { Store } from "./store.js";
 import { GatewayProvider } from "./provider.js";
 import { upstreamRouter } from "./proxy.js";
+import { staticResource } from "./owner.js";
 import type { Router } from "express";
 
 export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: boolean; log?: (msg: string) => void } = {}) {
@@ -15,7 +16,7 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
   const audit = (e: Record<string, unknown>) => { try { appendFileSync(auditPath, JSON.stringify({ ts: new Date().toISOString(), ...e }) + "\n", { mode: 0o600 }); } catch { /* never block a request on logging */ } };
   const registry = new Registry(cfg.upstreams, {
     dir: cfg.upstreamsDir, log: opts.log,
-    onRemoved: (names) => { for (const n of names) store.revokeResource(provider.resourceUrl(n)); },
+    onRemoved: (names) => { for (const n of names) { store.revokeResource(provider.resourceUrl(n)); store.revokeResource(staticResource(n)); } },
     onChange: (r) => audit({ event: "upstreams_reload", added: r.added, changed: r.changed, removed: r.removed }),
   });
   const provider: GatewayProvider = new GatewayProvider(cfg, store, audit, registry);
@@ -26,6 +27,7 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
   const issuer = new URL(cfg.publicUrl);
   app.use(mcpAuthRouter({ provider, issuerUrl: issuer, baseUrl: issuer, scopesSupported: ["mcp"], resourceName: "MCP gateway" }));
   app.get("/google/callback", provider.handleGoogleCallback);
+  if (!cfg.google) app.post("/approve", express.urlencoded({ extended: false, limit: "4kb" }), provider.handleApproval);
   app.post("/credentials", express.urlencoded({ extended: false, limit: "16kb" }), provider.handleCredentials);
   // One router per upstream, built on first use and rebuilt when its manifest changes. A request for a name
   // that is not in the registry (never added, or removed since) falls through to the 404 below.
