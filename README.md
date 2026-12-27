@@ -58,7 +58,7 @@ Needs LM Studio 0.4.0 or newer with its local server on. Five tools: `list_model
 - **Slow answers are fine.** After 45 seconds `ask_model` returns an id, and `get_answer` picks the answer up later, even from a new connection.
 - **It shares the GPU politely.** One question at a time. It never unloads a model you loaded on its own initiative, swaps only its own, and unloads those after 10 idle minutes.
 - **Freeing the GPU is one request away.** Any connected app may call `unload_model` on any model, yours included. Hide it with the gateway's `tools.deny` if you would rather not.
-- **Long answers can go to a file instead (off by default).** Set `LMSTUDIO_SAVE_DIR` to a folder, and `ask_model` gains `save`: the answer is written there, and the asking app gets only the file's name, size and first words. It can fetch the text later, in parts, with `get_answer` and `read`. The server names the files, and an app can read back only answers whose id it has. Files stay until you delete them.
+- **Long answers can stay on your computer (off by default).** See below.
 - **It stays in its lane.** The models get only the prompt: no files and none of the MCP servers set up in LM Studio.
 
 ### Asking not to be interrupted
@@ -79,6 +79,19 @@ The hold ends when the connection does, so a crash can't leave one behind. Leave
 
 An ordinary hold is a request: `unload_model` reports who is holding the model and why, and unloads it anyway if called again with `force`. For work that must not be cut off, add `--firm` (or `"firm":true`), and no agent can unload the model until the program ends. You still can, by closing the program or in LM Studio. Agents can't place holds; only programs on this computer can. Only this server knows about holds: LM Studio's own app, `lms unload` and other programs don't look at them. Questions may still be sent to a held model, which can slow it down.
 
+### Saved answers
+
+Set `LMSTUDIO_SAVE_DIR` to a folder, and `ask_model` gains `save_as`: the answer is written there, and the app gets only the file's name, size and first words. Apps then work on it in place:
+
+- `ask_model` with `files`: a local model reads saved answers, to summarize or compare them.
+- `find_answers`: list them, or search their text. Returns short excerpts.
+- `read_answer`: load one part.
+- `keep_answer`: move one to the `kept` folder.
+
+**Every connected app can find and read every saved answer**, so one can carry on where another stopped. They are named by title rather than by a code, so an app's permission prompt shows what is being read; but these are read-only tools, which many apps run without asking unless you tell them to. To take a file out of reach, move it out of the folder. Files with other names are never touched.
+
+A saved answer is deleted 30 days after it was last changed, unless it is in `kept`. `LMSTUDIO_SAVE_DAYS` changes that; 0 turns it off.
+
 ### Stopping everything
 
 Revoking a token doesn't stop questions it already asked. To end every question, waiting or running, whoever asked:
@@ -91,7 +104,7 @@ This works only on this computer; the gateway doesn't pass it on.
 
 Answers live in memory for 2 hours and are lost on restart. LM Studio itself also keeps the conversation, so follow-ups work.
 
-Settings, from the environment: `PORT` (8096), `LMSTUDIO_URL`, `LMSTUDIO_API_KEY` (if LM Studio requires a token), `LMSTUDIO_MAX_GB` (26: total model file size it may load up to), `LMSTUDIO_CONTEXT` (16384), `LMSTUDIO_IDLE_MINUTES` (10), `LMSTUDIO_SAVE_DIR` (unset: no saving; under systemd the folder also needs a `ReadWritePaths` line, see the unit file).
+Settings, from the environment: `PORT` (8096), `LMSTUDIO_URL`, `LMSTUDIO_API_KEY` (if LM Studio requires a token), `LMSTUDIO_MAX_GB` (26: total model file size it may load up to), `LMSTUDIO_CONTEXT` (16384), `LMSTUDIO_IDLE_MINUTES` (10), `LMSTUDIO_SAVE_DAYS` (30), `LMSTUDIO_SAVE_DIR` (unset: no saving; under systemd the folder also needs a `ReadWritePaths` line, see the unit file).
 
 ---
 

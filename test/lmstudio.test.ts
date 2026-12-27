@@ -6,7 +6,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Engine } from "../src/lmstudio/engine.js";
@@ -349,44 +349,66 @@ test("a stopped question never needs to retain the original prompt for retrieval
   assert.equal(question.prompt, "hi");
 });
 
-test("a saved answer goes to a file, and its text comes back only when asked for", async () => {
-  const props = async (n: string) => Object.keys((await client.listTools()).tools.find((t) => t.name === n)!.inputSchema.properties!);
-  assert.ok(!(await props("ask_model")).includes("save"), "not offered unless a folder is set");
-  assert.deepEqual(await props("get_answer"), ["answer_id"]);
-  const dir = mkdtempSync(join(tmpdir(), "lm-saved-")), url = `http://127.0.0.1:${(lm.address() as AddressInfo).port}`;
+test("saved answers stay on the computer: found, read in parts, handed to a model, kept or swept", async () => {
+  const tools = async () => (await client.listTools()).tools;
+  assert.equal((await tools()).length, 5, "nothing about saving unless a folder is set");
+  assert.ok(!("save_as" in (await tools()).find((t) => t.name === "ask_model")!.inputSchema.properties!));
+  const dir = mkdtempSync(join(tmpdir(), "lm-saved-")), url = `http://127.0.0.1:${(lm.address() as AddressInfo).port}`, logs: string[] = [];
   const restart = async () => {
     await client.close(); await mcp.close();
-    mcp = await startLmStudio({ port: 0, url, waitMs: 300, saveDir: dir });
+    mcp = await startLmStudio({ port: 0, url, waitMs: 300, saveDir: dir, log: (l) => logs.push(l) });
     client = new Client({ name: "t", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcp.port}/mcp`)));
   };
+  const names = (d = dir) => readdirSync(d).filter((n) => n.endsWith(".md")).sort();
   try {
+    writeFileSync(join(dir, "diary.md"), "private Whiskers"); utimesSync(join(dir, "diary.md"), 1, 1);
     await restart();
-    const long = "word ".repeat(20) + "x".repeat(19_899) + "\u{1F63A}" + "SECRET end";
+    const long = "word ".repeat(20) + "x".repeat(3_899) + "\u{1F63A} Whiskers (the cat) " + "y".repeat(100);
     fake.chat = (res) => { send(res, { type: "message.delta", content: long }); answer(res, ""); };
-    const r = await call("ask_model", { model: "small", prompt: "p", save: true });
-    assert.match(r.text, /^Saved on the user's computer: .*-small-[\w-]{16}\.md\n20011 characters/);
-    assert.ok(r.text.length < 700 && !r.text.includes("SECRET"));
-    const [name] = readdirSync(dir), id = idIn(r.text);
-    assert.equal(readFileSync(join(dir, name), "utf8"), long); assert.equal(statSync(join(dir, name)).mode & 0o077, 0);
-    assert.ok(!(await call("get_answer", { answer_id: id })).text.includes("SECRET"));
-    for (const again of [false, true]) { // the second time from disk alone
-      if (again) await restart();
-      const first = (await call("get_answer", { answer_id: id, read: true })).text, from = Number(/from (\d+)\./.exec(first)![1]);
-      const rest = (await call("get_answer", { answer_id: id, read: true, from })).text;
-      assert.equal(first.split("\n\n---\n")[0] + rest.split("\n\n---\n")[0], long);
-      assert.match((await call("get_answer", { answer_id: id, read: true, from: 99_999 })).text, /^Nothing there/);
-    }
-    writeFileSync(join(dir, "diary-notes.md"), "private");
-    for (const bad of ["notes", "../../etc/passwd", "", "diary-notes"]) assert.equal((await call("get_answer", { answer_id: bad, read: true })).isError, true, bad);
+    const ask = (extra = {}) => call("ask_model", { model: "small", prompt: "p", save_as: "../Cat Story!", ...extra });
+    const r = await ask();
+    const [file] = names().filter((n) => n !== "diary.md");
+    assert.match(file, /^\d{4}-\d\d-\d\d-\d{4}-cat-story-small\.md$/); assert.ok(r.text.includes(file));
+    assert.ok(r.text.length < 800 && !r.text.includes("Whiskers"));
+    assert.equal(readFileSync(join(dir, file), "utf8"), long); assert.equal(statSync(join(dir, file)).mode & 0o077, 0);
+    assert.ok(!(await call("get_answer", { answer_id: idIn(r.text) })).text.includes("Whiskers"));
+    await ask(); assert.equal(names().length, 3, "the same title in the same minute replaces nothing");
+    await restart(); // files outlive the server, for any app
+
+    const list = (await call("find_answers")).text;
+    assert.equal(list.split("\n").length, 2); assert.ok(!/diary|private|Whiskers/.test(list)); assert.match(list, /deleted after \d{4}-/);
+    const hit = (await call("find_answers", { search: "whiskers (THE", file })).text;
+    const at = Number(/at (\d+): /.exec(hit)![1]);
+    assert.equal(long.slice(at, at + 8), "Whiskers"); assert.ok(hit.length < 500); assert.match(hit, /\n\n1 found\./);
+    assert.match((await call("find_answers", { search: "private" })).text, /in none of the 2/);
+
+    const first = (await call("read_answer", { file })).text, from = Number(/from (\d+)\./.exec(first)![1]);
+    assert.equal(from, 3999, "a part does not end inside a character");
+    const rest = (await call("read_answer", { file, from })).text;
+    assert.equal(first.split("\n\n---\n")[0] + rest.split("\n\n---\n")[0], long); assert.match(rest, /That is the end/);
+    assert.match((await call("read_answer", { file, from, length: 1 })).text, /^\u{1F63A}\n/u);
+    for (const bad of ["diary.md", "../../etc/passwd", "kept", "."]) for (const t of ["read_answer", "keep_answer", "find_answers"]) assert.equal((await call(t, { file: bad })).isError, true, `${t} ${bad}`);
+
+    fake.chat = (res) => answer(res, "short");
+    await call("ask_model", { model: "small", prompt: "Summarize", files: [file] });
+    assert.equal(chats().at(-1)!.input, `Summarize\n\n--- File: ${file} ---\n${long}\n--- End of ${file} ---`);
+    assert.equal((await call("ask_model", { model: "small", prompt: "x", files: ["diary.md"] })).isError, true);
+
+    assert.match((await call("keep_answer", { file })).text, /^Kept: /); assert.match((await call("keep_answer", { file })).text, /already kept/);
+    assert.match((await call("find_answers", { file })).text, /\| kept \|/);
+    const other = names().find((n) => n !== "diary.md")!, old = Date.now() / 1000 - 31 * 86_400;
+    for (const p of [join(dir, other), join(dir, "kept", file)]) utimesSync(p, old, old);
+    await restart();
+    assert.deepEqual(names(), ["diary.md"]); assert.deepEqual(names(join(dir, "kept")), [file]);
+    assert.ok(logs.some((l) => l.includes(`deleted ${other}`)));
+
     // Stopped half way: what there is gets saved. No folder any more: the text is not lost.
     fake.hold = true;
-    const half = idIn((await call("ask_model", { model: "small", prompt: "p", save: true })).text);
+    const half = idIn((await ask()).text);
     assert.match((await call("stop_answer", { answer_id: half })).text, /^Stopped\.[\s\S]*Saved on the user's computer/);
     fake.hold = false; rmSync(dir, { recursive: true });
-    const lost = await call("ask_model", { model: "small", prompt: "p", save: true });
-    assert.match(lost.text, /could not be written/);
-    assert.match((await call("get_answer", { answer_id: idIn(lost.text), read: true })).text, /SECRET end/);
+    assert.match((await ask()).text, /^\[The file could not be written[^\n]*\n\nshort/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { AskError, describeHolds, Engine, type EngineOptions, type Job } from "./engine.js";
-import { findSaved, readPart, receipt } from "./saved.js";
+import { Answers } from "./saved.js";
 
 const line = (max: number) => z.string().min(1).max(max).transform((s) => s.replace(/[\p{Cc}\s]+/gu, " ").trim());
 const HOLD = z.object({ who: line(60), why: line(160), model: z.string().max(200).optional(), firm: z.boolean().optional() }).strict();
@@ -16,10 +16,10 @@ const guard = async (f: () => Promise<string>) => {
 };
 
 /** What the asking model reads. The answer comes first; bookkeeping is one line at the end. */
-export function report(job: Job, ahead: number, read = false, from = 0): string {
-  // Copies: what a caller sees in place of the text, or one part of it.
-  if (job.saved) job = { ...job, saved: undefined, save: false, text: read ? readPart(job.saved, from) : receipt(job.saved) };
-  else if (job.save && job.endedAt && job.text && !read) job = { ...job, text: `The file could not be written, so there is none. The text (${job.text.length} characters) is kept here for 2 hours: call get_answer with read true. Tell the user.` };
+export function report(job: Job, ahead: number, answers?: Answers): string {
+  // A copy: the caller sees the receipt in place of the text.
+  if (job.file && answers) job = { ...job, text: answers.receipt(job.file, job.text) };
+  else if (job.saveAs !== undefined && job.endedAt && job.text) job = { ...job, text: `[The file could not be written, so here is the text. Tell the user.]\n\n${job.text}` };
   const secs = Math.round(((job.endedAt ?? Date.now()) - (job.startedAt ?? job.createdAt)) / 1000);
   if (job.status === "done") {
     const cap = !job.hitCap ? "" : job.text
@@ -34,14 +34,13 @@ export function report(job: Job, ahead: number, read = false, from = 0): string 
   return `Not finished yet (${state}, ${secs} s). Call get_answer with answer_id "${job.id}" to wait for it.`;
 }
 
-const SAVE = { save: z.boolean().optional().describe("Write the answer to a file on the user's computer and return only its name, size and first words, so the text does not fill this conversation. Use it when the user wants a file, or for a long answer you do not need to read") };
-const READ = {
-  read: z.boolean().optional().describe("For a saved answer: return its text. Without this you get only the file's name and size"),
-  from: z.number().int().min(0).optional().describe("With read: the character to start at. Long texts come in parts, and each part says where the next one starts"),
+const FILE = z.string().min(1).max(300).describe("A file name from find_answers or ask_model");
+const SAVING = {
+  save_as: z.string().min(1).max(80).optional().describe("Save the answer on the user's computer under this short title and return only its file name, size and first words, so the text does not fill this conversation. Use it when the user wants a file, or for a long answer you need not read in full"),
+  files: z.array(FILE).min(1).max(10).optional().describe("Saved answers for the local model to read with the prompt, e.g. to summarize or compare them without loading them here. They must fit in its context"),
 };
 
-function buildServer(engine: Engine, waitMs: number): McpServer {
-  const canSave = engine.saveDir !== undefined;
+function buildServer(engine: Engine, waitMs: number, answers?: Answers): McpServer {
   const s = new McpServer({ name: "lmstudio", version: "0.1.0" }, {
     instructions: "Runs questions on the user's own GPU through LM Studio. The local models see only the prompt you send: no files, tools, or this conversation. They are smaller than you, so check what they return.",
   });
@@ -67,35 +66,26 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
       temperature: z.number().min(0).max(2).optional(),
       max_output_tokens: z.number().int().min(1).max(100_000).optional().describe("Includes reasoning, so leave room for it"),
       continue_from: z.string().max(64).optional().describe("An earlier answer_id, to follow up with the same model in the same conversation"),
-      ...(canSave ? SAVE : ({} as typeof SAVE)),
+      ...(answers ? SAVING : ({} as typeof SAVING)),
     },
   }, (a) => guard(async () => {
-    const job = await engine.ask({ model: a.model, prompt: a.prompt, system: a.system, reasoning: a.reasoning, temperature: a.temperature, maxOutputTokens: a.max_output_tokens, continueFrom: a.continue_from, save: a.save });
+    const files = answers ? (a.files ?? []).map((f) => `\n\n--- File: ${f} ---\n${answers.text(f)}\n--- End of ${f} ---`).join("") : "";
+    const job = await engine.ask({ model: a.model, prompt: a.prompt + files, system: a.system, reasoning: a.reasoning, temperature: a.temperature, maxOutputTokens: a.max_output_tokens, continueFrom: a.continue_from, saveAs: a.save_as });
     await engine.wait(job, waitMs);
-    return report(job, engine.ahead(job));
+    return report(job, engine.ahead(job), answers);
   }));
 
   s.registerTool("get_answer", {
     title: "Get a local model's answer", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    description: `Wait up to about ${Math.round(waitMs / 1000)} s for an answer that ask_model did not return in time. Call again while it says not finished.${canSave ? " Saved answers can be fetched at any later time." : ""}`,
-    inputSchema: { answer_id: z.string().max(64), ...(canSave ? READ : ({} as typeof READ)) },
-  }, (a) => guard(async () => {
-    let job: Job;
-    try { job = engine.get(a.answer_id); }
-    catch (e) { // forgotten by now, but perhaps still on disk
-      const saved = engine.saveDir && findSaved(engine.saveDir, a.answer_id);
-      if (!saved) throw e;
-      return a.read ? readPart(saved, a.from ?? 0) : receipt(saved);
-    }
-    await engine.wait(job, waitMs);
-    return report(job, engine.ahead(job), a.read, a.from);
-  }));
+    description: `Wait up to about ${Math.round(waitMs / 1000)} s for an answer that ask_model did not return in time. Call again while it says not finished.`,
+    inputSchema: { answer_id: z.string().max(64) },
+  }, (a) => guard(async () => { const job = engine.get(a.answer_id); await engine.wait(job, waitMs); return report(job, engine.ahead(job), answers); }));
 
   s.registerTool("stop_answer", {
     title: "Stop a local model", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Stop a question that is waiting or running, freeing the GPU. Returns what was written so far.",
     inputSchema: { answer_id: z.string().max(64) },
-  }, (a) => guard(async () => { const job = engine.stop(a.answer_id); return report(job, 0); }));
+  }, (a) => guard(async () => { const job = engine.stop(a.answer_id); return report(job, 0, answers); }));
 
   s.registerTool("unload_model", {
     title: "Unload local models", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -108,12 +98,32 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
       held.length ? `Left loaded, in use by another program: ${held.join(", ")}. If the user still wants it unloaded, call again with force true.` : "",
       firm.length ? `Left loaded, and force will not change that: ${firm.join(", ")}. The program asked not to be interrupted by agents. Tell the user; they can close that program or unload the model in LM Studio.` : ""].filter(Boolean).join("\n");
   }));
+  if (!answers) return s;
+
+  s.registerTool("find_answers", {
+    title: "Find saved answers", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    description: "List the answers saved on the user's computer, by any app, newest first; or search their text. Returns names and short excerpts with positions, never whole texts.",
+    inputSchema: { search: z.string().min(1).max(200).optional().describe("Words to look for, exactly as written apart from capitals. Leave out to list"), file: FILE.optional().describe("Look only in this file") },
+  }, (a) => guard(async () => answers.find(a.search, a.file)));
+
+  s.registerTool("read_answer", {
+    title: "Read part of a saved answer", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    description: "Load part of a saved answer into this conversation. For a summary, or a question about all of it, ask_model with files keeps the text out of here.",
+    inputSchema: { file: FILE, from: z.number().int().min(0).optional().describe("Character to start at; default 0"), length: z.number().int().min(1).max(20_000).optional().describe("How many characters; default 4000") },
+  }, (a) => guard(async () => answers.part(a.file, a.from ?? 0, a.length ?? 4000)));
+
+  s.registerTool("keep_answer", {
+    title: "Keep a saved answer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description: "Protect a saved answer from the automatic clean-up. Use it when the user wants to hold on to one.",
+    inputSchema: { file: FILE },
+  }, (a) => guard(async () => answers.keep(a.file)));
   return s;
 }
 
 /** Serve the tools as stateless streamable HTTP on loopback; put the gateway in front for anything else. */
-export async function startLmStudio(opts: EngineOptions & { port: number; waitMs?: number }) {
-  const engine = new Engine(opts);
+export async function startLmStudio(opts: Omit<EngineOptions, "save"> & { port: number; waitMs?: number; /** Folder for saved answers. Without it, saving is not offered at all. */ saveDir?: string; /** Delete them after this many days; 0 never does. */ saveDays?: number }) {
+  const answers = opts.saveDir ? new Answers(opts.saveDir, opts.saveDays ?? 30, opts.log ?? (() => {})) : undefined;
+  const engine = new Engine({ ...opts, save: answers && ((...a) => answers.save(...a)) });
   const app = express();
   app.disable("x-powered-by");
   app.use((req, res, next) => { if (localRequest(req.headers)) next(); else res.status(403).end(); }); // DNS-rebinding guard
@@ -140,7 +150,7 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
     if (!jsonRequest(req.headers)) { res.status(415).end(); return; }
     next();
   }, express.json({ limit: "4mb" }), async (req, res) => {
-    const server = buildServer(engine, opts.waitMs ?? 45_000);
+    const server = buildServer(engine, opts.waitMs ?? 45_000, answers);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
     await server.connect(transport);
@@ -153,6 +163,7 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
   return {
     port: (http.address() as AddressInfo).port, engine,
     close: async () => {
+      answers?.close();
       const closed = new Promise((r) => http.close(r));
       const cleanup = engine.close(); // freeze active holds before disconnecting their owners
       http.closeAllConnections();
