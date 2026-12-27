@@ -12,9 +12,9 @@ import { staticResource } from "./owner.js";
 import type { Router } from "express";
 
 /** Outside text in the log is cut short, so one request can neither crowd out its own account and tool nor fill the file. */
-function clip(v: unknown): unknown {
+function clip(v: unknown, item = 100): unknown {
   if (typeof v === "string") { const s = v.replace(/\p{C}/gu, "?"); return s.length > 200 ? `${s.slice(0, 200)}...` : s; }
-  if (Array.isArray(v)) return v.slice(0, 20).map((x) => { const s = clip(x); return typeof s === "string" && s.length > 100 ? `${s.slice(0, 100)}...` : s; });
+  if (Array.isArray(v)) return v.slice(0, 20).map((x) => { const s = clip(x); return typeof s === "string" && s.length > item ? `${s.slice(0, item)}...` : s; });
   return v;
 }
 
@@ -24,7 +24,7 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
   const audit = (e: Record<string, unknown>) => {
     try {
       const ts = new Date().toISOString();
-      let line = JSON.stringify({ ts, ...Object.fromEntries(Object.entries(e).map(([k, v]) => [k, clip(v)])) }) + "\n";
+      let line = JSON.stringify({ ts, ...Object.fromEntries(Object.entries(e).map(([k, v]) => [k, clip(v, k === "redirect_uris" ? 200 : 100)])) }) + "\n";
       if (Buffer.byteLength(line) > 16_384) line = JSON.stringify({ ts, event: e.event, upstream: e.upstream, email: e.email, denied: clip(e.denied), truncated: true }) + "\n";
       const size = statSync(auditPath, { throwIfNoEntry: false })?.size ?? 0;
       if (size + Buffer.byteLength(line) > 8 * 1024 * 1024) renameSync(auditPath, auditPath + ".1");

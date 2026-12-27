@@ -161,6 +161,12 @@ test("7: padding cannot hide a call from the audit log", async () => {
   assert.equal(seen.length, n);
 });
 
+test("a refused registration logs every callback in full, so the owner can allow it", async () => {
+  const uris = ["", "-test", "-sandbox"].flatMap((h) => ["r", "a"].map((p) => `https://oauth-redirect${h}.googleusercontent.com/${p}/user_bound_custom-mcp-${"0".repeat(60)}`));
+  assert.equal((await req("/register", { ip: "198.51.100.20", method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: uris }) })).status, 400);
+  assert.deepEqual(lastAudit().redirect_uris, uris);
+});
+
 test("8: hidden tools stay hidden in replayed streams and under odd ids", async () => {
   const t = newDeviceToken(built.store, "odd", "files", 1), auth = { authorization: `Bearer ${t}`, "last-event-id": "3" };
   const replay = await req("/files/mcp", { headers: { ...auth, accept: "text/event-stream" } });

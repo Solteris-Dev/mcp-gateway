@@ -28,7 +28,7 @@ export class GatewayProvider implements OAuthServerProvider {
         const client = c as OAuthClientInformationFull; // the SDK handler assigns client_id before calling
         const uris = (client.redirect_uris ?? []).map(String);
         if (!uris.length || !uris.every((u) => redirectAllowed(this.cfg.allowedRedirectUris, u))) {
-          this.audit({ event: "register_refused", redirect_uris: uris.slice(0, 5).map((u) => u.slice(0, 200)) });
+          this.audit({ event: "register_refused", redirect_uris: uris.slice(0, 10) });
           throw new InvalidClientMetadataError("redirect_uris must be callback URLs this gateway allows (allowedRedirectUris in its config)");
         }
         this.store.putClient(client.client_id, client);

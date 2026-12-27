@@ -39,6 +39,8 @@ Before going online, this fork was checked against the published advisories of m
 - Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in, with ten seconds of grace for apps that double-send.
 - Unapproved registrations and sign-ins are capped, and five wrong owner keys end a request.
 
+If an app says it can't register, look for `register_refused` in `audit.log`: it shows the callback addresses the app wanted. Add them to `allowedRedirectUris` in full (that list replaces the default one, so keep the entries you need from it). Gemini sends several under `oauth-redirect.googleusercontent.com`; don't use a `*` there, because other people's Google apps share that host.
+
 Both sign-in modes ask for approval of the client, callback and MCP address. Google mode needs a short-lived browser cookie for the return trip. The gateway supports the `mcp` scope. Before publishing, set `publicUrl` to the canonical HTTPS origin of the tunnel without a trailing slash. Keep the listener on loopback behind exactly one HTTP proxy.
 
 Then two reviews of the code itself, by other AI agents (GPT and Claude), found and fixed more; `test/findings.test.ts` has a test for each finding of the second. No person has audited it.
