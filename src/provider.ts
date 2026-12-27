@@ -5,6 +5,7 @@ import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextproto
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidTargetError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { redirectAllowed, type Config } from "./config.js";
+import { sourceOf } from "./requests.js";
 import { STATIC_PREFIX, staticResource, verifyOwnerKey } from "./owner.js";
 import { Registry } from "./registry.js";
 import { Store, randomToken, type Pending } from "./store.js";
@@ -43,7 +44,7 @@ export class GatewayProvider implements OAuthServerProvider {
     if (!resource || !this.knownResources().has(resource)) throw new InvalidTargetError("resource must be one of this gateway's MCP endpoints");
     if (!/^[A-Za-z0-9_-]{43}$/.test(params.codeChallenge)) throw new InvalidRequestError("Expected an S256 challenge");
     // Apps often ask for more (offline_access, say). They get mcp only, and the token reply tells them so.
-    this.approvalPage(res, { clientId: client.client_id, redirectUri: params.redirectUri, codeChallenge: params.codeChallenge, state: params.state, scopes: ["mcp"], resource, nonce: randomToken(16), expiresAt: nowSec() + 600 }, client.client_name);
+    this.approvalPage(res, { clientId: client.client_id, redirectUri: params.redirectUri, codeChallenge: params.codeChallenge, state: params.state, scopes: ["mcp"], resource, nonce: randomToken(16), expiresAt: nowSec() + 600, source: sourceOf(res.req.ip) }, client.client_name);
   }
 
   private approvalPage(res: Response, pending: Omit<Pending, "id">, clientName: string | undefined, error?: string) {

@@ -35,6 +35,8 @@ export interface Config {
   port: number;
   host: string;
   dataDir: string;
+  /** Your own tailnet, e.g. your-tailnet.ts.net: the only *.ts.net names an upstream may use. Default: taken from publicUrl. */
+  tailnet?: string;
   /** Sign in with Google. Leave it out to approve apps with the owner key instead (see owner.ts). */
   google?: { clientId: string; clientSecret: string; authUrl?: string; tokenUrl?: string };
   /** Only these Google accounts can sign in. Lowercase. Kept in config.json, never in git. */
@@ -75,14 +77,17 @@ export function parseConfig(raw: unknown): Config {
   } else if (c.allowedEmails?.length) fail("allowedEmails only works with google");
   for (const u of c.allowedRedirectUris ?? []) if (typeof u !== "string" || !/^https?:\/\/[^/*@\s]+\/([^*\s]*\/)?(\*|[^*\s]*)$/.test(u)) fail(`allowedRedirectUris: '${String(u)}' must be a full URL; a * may only stand for the last path segment`);
   if (!c.dataDir) fail("dataDir is required");
+  if (c.tailnet !== undefined && (typeof c.tailnet !== "string" || !/^[a-z0-9-]+\.ts\.net$/.test(c.tailnet))) fail("tailnet must look like your-tailnet.ts.net");
+  const tailnet = c.tailnet ?? /^[a-z0-9-]+\.([a-z0-9-]+\.ts\.net)$/.exec(new URL(c.publicUrl!).hostname)?.[1];
   const upstreams = c.upstreams ?? {};
-  for (const [name, u] of Object.entries(upstreams)) validateUpstream(name, u, `config: upstream '${name}'`);
+  for (const [name, u] of Object.entries(upstreams)) validateUpstream(name, u, `config: upstream '${name}'`, false, tailnet);
   if (c.upstreamsDir !== undefined && (typeof c.upstreamsDir !== "string" || !c.upstreamsDir)) fail("upstreamsDir must be a path");
   return {
     publicUrl: c.publicUrl!,
     port: c.port ?? 8092,
     host: c.host ?? "127.0.0.1",
     dataDir: c.dataDir!,
+    tailnet,
     google: c.google,
     allowedEmails: (c.allowedEmails ?? []).map((e) => e.toLowerCase()),
     allowedRedirectUris: c.allowedRedirectUris ?? DEFAULT_REDIRECTS,
@@ -101,7 +106,7 @@ const MANIFEST_FIELDS = new Set(["name", "title", "url", "tools", "headers", "cr
  * Check one upstream (from config.json or from a manifest) and throw an Error whose message starts with `where`
  * and names the field. The loopback/tailnet guard lives here, so every way of defining an upstream goes through it.
  */
-export function validateUpstream(name: string, raw: unknown, where: string, strict = false): UpstreamConfig {
+export function validateUpstream(name: string, raw: unknown, where: string, strict = false, tailnet?: string): UpstreamConfig {
   const fail = (m: string): never => { throw new Error(`${where}: ${m}`); };
   if (!NAME.test(name)) fail(`name '${name}' must be lowercase letters, digits and dashes`);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail("must be a JSON object");
@@ -111,7 +116,7 @@ export function validateUpstream(name: string, raw: unknown, where: string, stri
   let url: URL;
   try { url = new URL(u.url as string); } catch { return fail("url is not a valid URL"); }
   if (url.protocol !== "http:" && url.protocol !== "https:") fail("url must be http or https");
-  if (!isLocalHost(url.hostname)) fail(`url must be a loopback or tailnet address, not ${url.hostname}`);
+  if (!isLocalHost(url.hostname, tailnet)) fail(`url must be a loopback or tailnet address, not ${url.hostname}${url.hostname.endsWith(".ts.net") ? ` (your own tailnet is ${tailnet ?? "not known; set tailnet in config.json"})` : ""}`);
   if (u.title !== undefined && typeof u.title !== "string") fail("title must be a string");
   const strings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
   if (u.tools !== undefined) {
@@ -146,17 +151,18 @@ export function validateUpstream(name: string, raw: unknown, where: string, stri
 }
 
 /** Parse a manifest file's text. The name comes from the file name; a `name` field, if present, must agree. */
-export function parseManifest(file: string, text: string): { name: string; upstream: UpstreamConfig } {
+export function parseManifest(file: string, text: string, tailnet?: string): { name: string; upstream: UpstreamConfig } {
   const name = file.replace(/\.json$/, "");
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new Error(`${file}: not valid JSON (${e instanceof Error ? e.message : "parse error"})`); }
   const declared = (raw as { name?: unknown } | null)?.name;
   if (declared !== undefined && declared !== name) throw new Error(`${file}: name '${String(declared)}' must match the file name '${name}'`);
-  return { name, upstream: validateUpstream(name, raw, file, true) };
+  return { name, upstream: validateUpstream(name, raw, file, true, tailnet) };
 }
 
-export function isLocalHost(h: string): boolean {
-  return h === "localhost" || h === "::1" || h === "[::1]" || /^127\./.test(h) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) || h.endsWith(".ts.net");
+/** `h` comes from a parsed URL, so an address is always four plain numbers. Other people's tailnets also end in .ts.net. */
+export function isLocalHost(h: string, tailnet?: string): boolean {
+  return h === "localhost" || h === "[::1]" || /^127(\.\d{1,3}){3}$/.test(h) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d{1,3}){2}$/.test(h) || (!!tailnet && h.endsWith(`.${tailnet}`));
 }
 
 export function loadConfig(path: string): Config {

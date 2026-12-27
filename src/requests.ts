@@ -1,4 +1,6 @@
 import type { IncomingHttpHeaders } from "node:http";
+import type { ErrorRequestHandler } from "express";
+import { ipKeyGenerator } from "express-rate-limit";
 
 const LOCAL_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 export function localRequest({ host, origin }: IncomingHttpHeaders): boolean {
@@ -8,6 +10,17 @@ export function localRequest({ host, origin }: IncomingHttpHeaders): boolean {
 export function jsonRequest(headers: IncomingHttpHeaders): boolean {
   return headers["content-type"]?.split(";", 1)[0].trim().toLowerCase() === "application/json";
 }
+
+/** Who a request counts against. One IPv6 customer holds a whole block of addresses, so a block counts as one source. */
+export const sourceOf = (ip: string | undefined): string => (ip ? ipKeyGenerator(ip) : "unknown");
+
+/** Last in every app: Express's own error page shows stack traces and install paths. */
+export const jsonErrors: ErrorRequestHandler = (err, _req, res, _next) => {
+  const status = err?.status >= 400 && err.status < 500 ? Number(err.status) : 500;
+  if (status === 500) console.error(err);
+  if (res.headersSent) { res.destroy(); return; }
+  res.status(status).json({ error: status === 500 ? "server_error" : "invalid_request" });
+};
 
 /** Rolling minute. Keep only accepted timestamps and at most maxKeys recently used buckets. */
 export function minuteLimit(max: number, maxKeys = 4096) {

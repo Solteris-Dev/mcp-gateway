@@ -132,7 +132,7 @@ export async function startAdmin(opts: AdminOptions): Promise<{ port: number; cl
       else if (tool.includes("*")) ctx.out(`Not allowed: ${clean(tool)} has a * in its name, which would match other tools.`);
       else allow.push(tool);
     }
-    updateManifest(m.file, (x) => {
+    updateManifest(m.file, ctx.config().tailnet, (x) => {
       x.snapshot = snapshot;
       x.tools = { ...(x.tools ?? {}), allow, ...(x.tools?.deny ? { deny: x.tools.deny.filter((d) => !allow.includes(d)) } : {}) };
       x.approved = Object.fromEntries(allow.map((t) => [t, snapshot[t]]));

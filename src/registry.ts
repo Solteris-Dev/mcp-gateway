@@ -6,6 +6,8 @@ export interface ReloadResult { added: string[]; changed: string[]; removed: str
 export interface RegistryOptions {
   /** Directory of `<name>.json` manifests. Without it only the inline upstreams exist. */
   dir?: string;
+  /** The owner's tailnet (see Config.tailnet). */
+  tailnet?: string;
   log?: (msg: string) => void;
   /** Called after the live set changed, with the names that are gone (their tokens must stop working). */
   onRemoved?: (names: string[]) => void;
@@ -31,10 +33,12 @@ export class Registry {
   private watcher?: FSWatcher;
   private timer?: NodeJS.Timeout;
   private debounce?: NodeJS.Timeout;
+  /** False when a manifest could not be read or was refused at start, so the set of names may be incomplete. */
+  readonly complete: boolean;
 
   constructor(private inline: Record<string, UpstreamConfig>, private opts: RegistryOptions = {}) {
     this.rebuild(false);
-    this.reload(false);
+    this.complete = !this.reload(false).errors.length;
   }
 
   private log(m: string) { (this.opts.log ?? ((x) => console.log(x)))(`upstreams: ${m}`); }
@@ -66,14 +70,17 @@ export class Registry {
             if (this.files.get(f)?.sig === sig || this.badSig.get(f) === sig) continue;
             try {
               if (st.size > MAX_MANIFEST_BYTES) throw new Error(`${f}: larger than ${MAX_MANIFEST_BYTES} bytes`);
-              const { name, upstream } = parseManifest(f, readFileSync(join(dir, f), "utf8"));
+              const { name, upstream } = parseManifest(f, readFileSync(join(dir, f), "utf8"), this.opts.tailnet);
               this.files.set(f, { name, upstream, sig }); this.badSig.delete(f);
             } catch (e) {
               const m = (e as Error).message;
               this.badSig.set(f, sig); errors.push(m);
               this.log(`rejected ${m}${this.files.has(f) ? " (keeping the previous version)" : ""}`);
             }
-          } catch { /* vanished between listing and reading: the next pass sees it gone */ }
+          } catch (e) {
+            // Vanished between listing and reading: the next pass sees it gone. Anything else leaves the set incomplete.
+            if ((e as NodeJS.ErrnoException).code !== "ENOENT") errors.push(`${f}: ${(e as Error).message}`);
+          }
         }
       }
     }

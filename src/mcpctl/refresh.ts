@@ -26,7 +26,7 @@ export async function refreshTools(ctx: Context, name: string, opts: { save: boo
   const next = snapshotOf(tools);
   let upstream = target.upstream;
   let previous: Snapshot | undefined = upstream.snapshot;
-  if (opts.save && target.file) upstream = updateManifest(target.file, (m) => { previous = m.snapshot; m.snapshot = next; });
+  if (opts.save && target.file) upstream = updateManifest(target.file, ctx.config().tailnet, (m) => { previous = m.snapshot; m.snapshot = next; });
   else upstream = { ...upstream, snapshot: next };
   return { target, upstream, tools, diff: diffSnapshots(previous, next), flagged: tools.map((t) => t.name).filter((n) => changedSinceAllowed(upstream, n)) };
 }

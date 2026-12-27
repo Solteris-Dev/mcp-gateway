@@ -110,7 +110,7 @@ test("anyone may unload any model, except one that is answering", async () => {
   fake.hold = true; fake.loaded.set("mine", "big");
   const id = idIn((await call("ask_model", { model: "small", prompt: "x" })).text);
   const r = await call("unload_model");
-  assert.match(r.text, /Unloaded: big\nStill answering.*small/); assert.ok(r.text.includes(id));
+  assert.match(r.text, /Unloaded: big\nStill answering.*small/); assert.ok(!r.text.includes(id), "the id would open another app's conversation");
   assert.deepEqual([...fake.loaded.values()], ["small"]);
   await call("stop_answer", { answer_id: id });
   assert.equal((await call("unload_model")).text, "Unloaded: small");

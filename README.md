@@ -20,17 +20,20 @@ npm run -s access -- owner-key                     # for apps that sign in with 
 npm run -s access -- token add phone lmstudio      # for apps that take a token
 npm run -s access -- token list
 npm run -s access -- token revoke phone
+npm run -s access -- app list                      # apps signed in with OAuth
+npm run -s access -- app revoke <id>
 ```
 
 Both secrets are shown once and stored only as hashes. `deploy/mcp-gateway.service` and `deploy/lmstudio-mcp.service` run the two parts; both listen on loopback only until you put a tunnel in front (step 5 below).
 
-Device tokens keep working when `publicUrl` changes; OAuth sign-ins do not. Removing an MCP ends its tokens for good.
+Device tokens keep working when `publicUrl` changes; OAuth sign-ins do not. An app that signed in with OAuth stays signed in for as long as it keeps renewing, also after you make a new owner key; `app revoke` ends it. Removing an MCP ends its tokens for good: at once for a manifest, at the next start for an entry in `config.json`. (If a manifest can't be read at start, nothing is dropped until a start where all of them can.)
 
 ## Hardening
 
 Before going online, this fork was checked against the published advisories of mcphub, docker/mcp-gateway, mcp-proxy, FastMCP, ContextForge and the MCP TypeScript SDK, plus issue titles, open and closed, from related gateways (2026-12-25). That added:
 
-- Requests are forwarded as the gateway parsed them, so a doubled key can't show the tool policy one name and the MCP another.
+- Requests are forwarded as the gateway parsed them, so a doubled key can't show the tool policy one name and the MCP another. Keys the protocol doesn't define are left out, because some MCPs read `Name` as `name`.
+- With `tools` rules, hidden tools are taken out of every reply and stream event, whatever it answers. Each is held in memory to do that, up to 16 MB. Without rules, replies pass straight through.
 - An MCP that answers with a redirect is refused, so its `headers` go nowhere else.
 - Revoking a token ends its open streams within seconds. Expiry also closes streams.
 - Disconnecting an app ends its access and refresh tokens together. A refresh token used twice ends the sign-in, with ten seconds of grace for apps that double-send.
@@ -38,7 +41,9 @@ Before going online, this fork was checked against the published advisories of m
 
 Both sign-in modes ask for approval of the client, callback and MCP address. Google mode needs a short-lived browser cookie for the return trip. The gateway supports the `mcp` scope. Before publishing, set `publicUrl` to the canonical HTTPS origin of the tunnel without a trailing slash. Keep the listener on loopback behind exactly one HTTP proxy.
 
-Gateway audit entries rotate at 8 MiB with one previous file (`audit.log.1`). Entries over 16 KiB are summarized. Per source address, the gateway allows 60 requests a minute across approval, callback and credential forms, and 600 a minute across other routes. The SDK's endpoint limits and the 240 requests per minute per account per MCP also apply. Shared addresses share the source limits.
+Then two reviews of the code itself, by other AI agents (GPT and Claude), found and fixed more; `test/findings.test.ts` has a test for each finding of the second. No person has audited it.
+
+Gateway audit entries rotate at 8 MiB with one previous file (`audit.log.1`). Long names in them are cut short, and a request may hold at most 20 messages, so a call can't hide behind padding. Someone with a working token can still push old entries out over hours. Per source address (for IPv6, per /56 block), the gateway allows 60 requests a minute across approval, callback and credential forms, and 600 a minute across other routes. The SDK's endpoint limits and the 240 requests per minute per account per MCP also apply. Shared addresses share the source limits.
 
 Known limits: `tools` rules cover tools, not an MCP's resources or prompts. The gateway can't tell a wise tool call from a foolish one; that is still up to whoever reads the approval.
 
@@ -70,6 +75,16 @@ curl -N http://127.0.0.1:8096/hold --json '{"who":"captions","why":"live talk","
 The hold ends when the connection does, so a crash can't leave one behind. Leave `model` out to cover whatever is loaded. A model that isn't loaded yet gets its room kept free.
 
 An ordinary hold is a request: `unload_model` reports who is holding the model and why, and unloads it anyway if called again with `force`. For work that must not be cut off, add `--firm` (or `"firm":true`), and no agent can unload the model until the program ends. You still can, by closing the program or in LM Studio. Agents can't place holds; only programs on this computer can. Only this server knows about holds: LM Studio's own app, `lms unload` and other programs don't look at them. Questions may still be sent to a held model, which can slow it down.
+
+### Stopping everything
+
+Revoking a token doesn't stop questions it already asked. To end every question, waiting or running, whoever asked:
+
+```sh
+curl http://127.0.0.1:8096/stop --json '{}'
+```
+
+This works only on this computer; the gateway doesn't pass it on.
 
 Answers live in memory for 2 hours and are lost on restart. LM Studio itself also keeps the conversation, so follow-ups work.
 
@@ -127,7 +142,7 @@ One file per upstream, `upstreams.d/<name>.json`, in the directory named by `ups
 }
 ```
 
-- `url` (required): loopback or tailnet only, http or https; anything else is refused.
+- `url` (required): loopback or tailnet only, http or https; anything else is refused. Of the `*.ts.net` names only your own tailnet's count. It is taken from `publicUrl`; with your own domain there, set `"tailnet": "your-tailnet.ts.net"` in config.json.
 - `title`, `tools` (`allow` / `deny`, same rules as above), `headers`, `credentials`: exactly as in the `upstreams` block of config.json.
 - `name` (optional): if present it must equal the file name.
 - Written and read by `mcpctl add`, type-checked and otherwise ignored by the gateway: `source`, `run`, `port`, `envFile`, `unit`, `http`, `install`, `autoOk`.

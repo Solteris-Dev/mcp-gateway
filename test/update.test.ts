@@ -41,7 +41,7 @@ before(async () => {
   writeFileSync(join(root, "upstreams.d", "hand.json"), JSON.stringify({ url: "http://127.0.0.1:9/mcp" }));
   v1 = repo.commit("one", { "server.mjs": SERVER, "build.mjs": BUILD, "data.txt": "original", ".gitignore": "ignored.txt\n", ...spec("v1") });
   await mcpctl(add, ["books", "--git", repo.dir, "--run", "node server.mjs", "--http", "--install", "node build.mjs", "--port", String(await freePort())]);
-  updateManifest(join(root, "upstreams.d", "books.json"), (m) => { m.tools = { allow: ["search"] }; });
+  updateManifest(join(root, "upstreams.d", "books.json"), undefined, (m) => { m.tools = { allow: ["search"] }; });
   appendFileSync(join(root, "envs", "books", "env"), "TOKEN=filled\n");
 });
 after(() => host.close());
@@ -179,13 +179,13 @@ test("only one change at a time; an unfinished one must be rolled back first", a
 
 test("an upstream that takes per-user credentials cannot be health checked, so it is not touched", async () => {
   const file = join(root, "upstreams.d", "books.json");
-  updateManifest(file, (m) => { m.credentials = { title: "t", fields: [{ name: "user", label: "User" }] }; });
+  updateManifest(file, undefined, (m) => { m.credentials = { title: "t", fields: [{ name: "user", label: "User" }] }; });
   const before = head();
   calls.length = 0;
   await assert.rejects(mcpctl(update, ["books"]), /per-user credentials/);
   assert.deepEqual(calls, []);
   assert.equal(head(), before);
-  updateManifest(file, (m) => { delete m.credentials; });
+  updateManifest(file, undefined, (m) => { delete m.credentials; });
 });
 
 test("upstreams mcpctl did not add are never changed", async () => {

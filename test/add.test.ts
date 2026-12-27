@@ -196,7 +196,7 @@ test("add installs from git, picks a free unclaimed port, and exposes nothing", 
 });
 
 test("adding the same name again updates it: same port, same policy, new tools hidden", async () => {
-  updateManifest(join(mdir, "books.json"), (m) => { m.tools = { allow: ["search"] }; });
+  updateManifest(join(mdir, "books.json"), undefined, (m) => { m.tools = { allow: ["search"] }; });
   writeFileSync(join(root, "envs", "books", "env"), "TOKEN=filled\n");
   writeFileSync(join(repo, "server.mjs"), stdioServer(["search", "wipe", "brand_new"]));
   git("commit", "-qam", "two");

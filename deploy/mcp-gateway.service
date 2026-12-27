@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 WorkingDirectory=%h/workspace/mcp-gateway
 Environment=GATEWAY_CONFIG=%h/.config/mcp-gateway/config.json
+Environment=NODE_ENV=production
 ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning dist/src/main.js
 Restart=on-failure
 RestartSec=3

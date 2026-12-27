@@ -144,10 +144,11 @@ export function readUnit(file: string, name: string): { managed: boolean; claude
  */
 export async function revokeTokens(cfg: Config, name: string): Promise<void> {
   if (!isAbsolute(cfg.dataDir) || !existsSync(join(cfg.dataDir, "gateway.db"))) return;
-  const { Store } = await import("../store.js");
+  const { Store } = await import("../store.js"), { staticResource } = await import("../owner.js");
   const store = new Store(cfg.dataDir);
   try {
     store.db.exec("PRAGMA busy_timeout=5000");
     store.revokeResource(`${cfg.publicUrl}/${name}/mcp`);
+    store.revokeResource(staticResource(name));
   } finally { store.db.close(); }
 }

@@ -41,7 +41,7 @@ test("a repeated key cannot show the policy one tool and the upstream another", 
   for (const name of ['["delete"]', "{}", "null", "1"]) assert.equal((await post(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":${name}}}`)).status, 400);
   for (const b of ["null", "[null]", "1"]) assert.equal((await post(b)).status, 400);
   assert.equal(seen.length, n);
-  assert.equal(canonical('{"a":1.10,"b":"é","__proto__":{"c":1e400}}'), '{"a":1.10,"b":"é","__proto__":{"c":1e400}}');
+  assert.equal(canonical('{"params":{"a":1.10,"b":"é","__proto__":{"c":1e400}}}'), '{"params":{"a":1.10,"b":"é","__proto__":{"c":1e400}}}');
 });
 
 test("an upstream's redirect is refused, so its key goes nowhere else", async () => {

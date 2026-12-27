@@ -50,15 +50,15 @@ export function findUpstream(ctx: Context, name: string): Target {
   const cfg = ctx.config();
   if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw new CliError(`'${name}' is not an upstream name`);
   const file = join(cfg.upstreamsDir!, `${name}.json`);
-  if (existsSync(file)) return { name, file, upstream: readManifest(file).upstream };
+  if (existsSync(file)) return { name, file, upstream: readManifest(file, cfg.tailnet).upstream };
   if (Object.hasOwn(cfg.upstreams, name)) return { name, upstream: cfg.upstreams[name] };
   throw new CliError(`no upstream '${name}' (no manifest in ${cfg.upstreamsDir} and no entry in config.json)`);
 }
 
 /** Read and validate a manifest. A JSON parse error quotes the file, which may hold header secrets: never echo it. */
-export function readManifest(file: string): { upstream: UpstreamConfig; manifest: Manifest } {
+export function readManifest(file: string, tailnet: string | undefined): { upstream: UpstreamConfig; manifest: Manifest } {
   const text = readFileSync(file, "utf8");
-  try { return { upstream: parseManifest(basename(file), text).upstream, manifest: JSON.parse(text) as Manifest }; }
+  try { return { upstream: parseManifest(basename(file), text, tailnet).upstream, manifest: JSON.parse(text) as Manifest }; }
   catch (e) { throw new CliError((e as Error).message.replace(/not valid JSON.*/s, "not valid JSON")); }
 }
 
@@ -80,15 +80,15 @@ const MAX_MANIFEST_BYTES = 256 * 1024; // the gateway refuses larger files
  * The result is validated first, so mcpctl never writes a file the gateway would reject. Nothing is written
  * when nothing changed.
  */
-export function updateManifest(file: string, mutate: (m: Manifest) => void): UpstreamConfig {
+export function updateManifest(file: string, tailnet: string | undefined, mutate: (m: Manifest) => void): UpstreamConfig {
   const path = realpathSync(file); // a symlinked manifest stays a symlink
   const before = readFileSync(path, "utf8");
-  parseManifest(basename(file), before);
+  parseManifest(basename(file), before, tailnet);
   const m = JSON.parse(before) as Manifest;
   const unchanged = JSON.stringify(m);
   mutate(m);
   const text = `${JSON.stringify(m, null, 2)}\n`;
-  const { upstream } = parseManifest(basename(file), text);
+  const { upstream } = parseManifest(basename(file), text, tailnet);
   if (JSON.stringify(m) === unchanged) return upstream;
   if (Buffer.byteLength(text) > MAX_MANIFEST_BYTES) throw new CliError(`${basename(file)} would exceed ${MAX_MANIFEST_BYTES} bytes; not written`);
   const mode = statSync(path).mode & 0o7777;

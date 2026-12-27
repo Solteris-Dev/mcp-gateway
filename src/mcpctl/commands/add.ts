@@ -34,7 +34,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
   let old: Manifest | undefined;
   if (existsSync(file)) {
     const text = readFileSync(file, "utf8");
-    try { parseManifest(`${name}.json`, text); }
+    try { parseManifest(`${name}.json`, text, cfg.tailnet); }
     // A JSON parse error quotes the file, which may hold header secrets: never echo it.
     catch (e) { throw new CliError((e as Error).message.replace(/not valid JSON.*/s, "not valid JSON")); }
     old = JSON.parse(text) as Manifest;
@@ -138,7 +138,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
     mkdirSync(set.unitDir, { recursive: true });
     writeFileSync(unitFile, renderUnit(service(port, resolved, claudeBefore)), { mode: 0o644 });
     if (old) {
-      updateManifest(file, (m) => { delete m.http; delete m.install; Object.assign(m, fields(port)); });
+      updateManifest(file, cfg.tailnet, (m) => { delete m.http; delete m.install; Object.assign(m, fields(port)); });
     } else {
       await revokeTokens(cfg, name); // nothing left over from an earlier upstream of this name
       createManifest(file, { ...fields(port), tools: { allow: [] } });
@@ -160,7 +160,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
   await mustSystemctl("enable", unit);
   await mustSystemctl("restart", unit);
 
-  const upstream: UpstreamConfig = parseManifest(`${name}.json`, readFileSync(file, "utf8")).upstream;
+  const upstream: UpstreamConfig = parseManifest(`${name}.json`, readFileSync(file, "utf8"), cfg.tailnet).upstream;
   const { answered, why } = await waitAnswer(ctx, upstream, unit);
   if (listeners(set.procNet, port).some((a) => !isLoopbackAddress(a))) {
     await systemctl("disable", "--now", unit);

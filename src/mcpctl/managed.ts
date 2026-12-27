@@ -40,7 +40,7 @@ export function loadManaged(ctx: Context, name: string): Managed {
     throw new CliError(`no upstream '${clean(name)}'`);
   }
   const file = join(cfg.upstreamsDir!, `${name}.json`);
-  const { upstream, manifest } = readManifest(file);
+  const { upstream, manifest } = readManifest(file, cfg.tailnet);
   const unit = unitName(name);
   if (manifest.unit !== unit) throw new Unmanaged(name, "its manifest was not written by mcpctl add");
   checkName(name);

@@ -25,7 +25,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
     try {
       if (manifests.has(name)) {
         const text = readFileSync(join(dir, `${name}.json`), "utf8");
-        upstream = parseManifest(`${name}.json`, text).upstream;
+        upstream = parseManifest(`${name}.json`, text, cfg.tailnet).upstream;
         raw = JSON.parse(text);
       } else upstream = cfg.upstreams[name];
     } catch (e) {

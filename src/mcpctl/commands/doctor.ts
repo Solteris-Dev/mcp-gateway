@@ -166,7 +166,7 @@ async function checkRoute(cfg: Config, name: string, report: Report): Promise<vo
 async function checkUpstream(ctx: Context, cfg: Config, name: string, hasManifest: boolean, report: Report, last: string | undefined): Promise<void> {
   let upstream = cfg.upstreams[name];
   if (hasManifest) {
-    try { upstream = readManifest(join(cfg.upstreamsDir!, `${name}.json`)).upstream; }
+    try { upstream = readManifest(join(cfg.upstreamsDir!, `${name}.json`), cfg.tailnet).upstream; }
     catch (e) { return report("FAIL", `manifest is invalid: ${clean((e as Error).message, 300)}`, "correct the file; the gateway keeps the last good version"); }
   }
   let managed: Managed | undefined;

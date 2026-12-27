@@ -26,7 +26,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
   const reviewed = new Set<string>(), skipped: string[] = [], blocked: string[] = [];
   let narrowed = false, untouched = false;
   let previous: Snapshot | undefined;
-  const upstream = updateManifest(file, (m) => {
+  const upstream = updateManifest(file, ctx.config().tailnet, (m) => {
     previous = m.snapshot;
     m.snapshot = snapshot;
     const policy = { ...(m.tools ?? {}) };

@@ -49,7 +49,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
     if (values.all || values.auto || (values["auto-ok"] && values["no-auto-ok"])) throw new CliError(`usage: ${usage}`);
     const m = loadManaged(ctx, positionals[0]);
     const on = !!values["auto-ok"];
-    if (!dryRun) updateManifest(m.file, (x) => { if (on) x.autoOk = true; else delete x.autoOk; });
+    if (!dryRun) updateManifest(m.file, ctx.config().tailnet, (x) => { if (on) x.autoOk = true; else delete x.autoOk; });
     return ctx.out(`${dryRun ? "Dry run: would set" : "Set"} unattended updates of '${m.name}' ${on ? "on: applied only when the tool list stays the same" : "off"}.`);
   }
 

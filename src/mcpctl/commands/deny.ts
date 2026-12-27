@@ -11,7 +11,7 @@ export async function run(argv: string[], ctx: Context): Promise<void> {
   if (!name || !unwanted.length || unwanted.some((u) => !u)) throw new CliError(`usage: ${usage}`);
   const file = requireManifest(findUpstream(ctx, name));
   let known: string[] | undefined;
-  updateManifest(file, (m) => {
+  updateManifest(file, ctx.config().tailnet, (m) => {
     known = m.snapshot && Object.keys(m.snapshot);
     const policy = { ...(m.tools ?? {}) };
     policy.deny = [...new Set([...(policy.deny ?? []), ...unwanted])];

@@ -186,6 +186,13 @@ export class Engine {
     return j;
   }
 
+  /** End every question, waiting or running. For the owner: a revoked token's questions would otherwise still take their turn. */
+  stopAll(): number {
+    const ids = [...this.aborts.keys()];
+    for (const id of ids) this.stop(id);
+    return ids.length;
+  }
+
   private end(job: Job, status: Status, error?: string) {
     if (ended(job)) return;
     job.status = status; job.error = error; job.endedAt = Date.now();
@@ -288,7 +295,7 @@ export class Engine {
     const unloaded: string[] = [], busy: string[] = [], held: string[] = [], firm: string[] = [];
     for (const m of models) {
       if (!m.loaded_instances?.length || (key !== undefined && m.key !== key)) continue;
-      if (active?.ask.model === m.key) { busy.push(`${m.key} (answer_id ${active.id})`); continue; }
+      if (active?.ask.model === m.key) { busy.push(m.key); continue; }
       const holds = this.heldBy(m.key);
       if (holds.some((h) => h.firm)) { firm.push(m.key + describeHolds(holds)); continue; }
       if (holds.length && !force) { held.push(m.key + describeHolds(holds)); continue; }

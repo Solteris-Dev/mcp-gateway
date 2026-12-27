@@ -1,4 +1,4 @@
-import { jsonRequest, localRequest } from "../requests.js";
+import { jsonErrors, jsonRequest, localRequest } from "../requests.js";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import { z } from "zod";
@@ -78,7 +78,7 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
   }, (a) => guard(async () => {
     const { unloaded, busy, held, firm } = await engine.unload(a.model, a.force);
     return [unloaded.length ? `Unloaded: ${unloaded.join(", ")}` : busy.length + held.length + firm.length ? "" : "Nothing to unload; it was not loaded.",
-      busy.length ? `Still answering, so left loaded: ${busy.join(", ")}. Call stop_answer first if it should stop.` : "",
+      busy.length ? `Still answering, so left loaded: ${busy.join(", ")}. To stop it first, call stop_answer with the answer_id you were given for it. If you were given none, another app asked: tell the user.` : "",
       held.length ? `Left loaded, in use by another program: ${held.join(", ")}. If the user still wants it unloaded, call again with force true.` : "",
       firm.length ? `Left loaded, and force will not change that: ${firm.join(", ")}. The program asked not to be interrupted by agents. Tell the user; they can close that program or unload the model in LM Studio.` : ""].filter(Boolean).join("\n");
   }));
@@ -105,6 +105,11 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
     const beat = setInterval(() => res.write("\n"), 30_000); // some HTTP clients give up on a silent connection
     res.on("close", () => { clearInterval(beat); release(); });
   });
+  // Only programs on this computer reach this: the gateway passes on /mcp and nothing else.
+  app.post("/stop", (req, res) => {
+    if (!jsonRequest(req.headers)) { res.status(415).end(); return; }
+    res.json({ stopped: engine.stopAll() });
+  });
   app.post("/mcp", (req, res, next) => {
     if (!jsonRequest(req.headers)) { res.status(415).end(); return; }
     next();
@@ -116,6 +121,7 @@ export async function startLmStudio(opts: EngineOptions & { port: number; waitMs
     await transport.handleRequest(req, res, req.body);
   });
   app.all("/mcp", (_req, res) => { res.status(405).set("allow", "POST").end(); });
+  app.use(jsonErrors);
   const http = app.listen(opts.port, "127.0.0.1");
   await new Promise<void>((ok, fail) => { http.once("listening", ok); http.once("error", fail); });
   return {
