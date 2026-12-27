@@ -47,12 +47,12 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
   });
   s.registerTool("list_models", {
     title: "List local models", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    description: "List the models in the user's LM Studio: size, context, whether loaded, and allowed reasoning settings, then whether a question is running or waiting. Call it before the first ask_model, because the keys are specific to this machine.",
+    description: "List the models in the user's LM Studio: size, whether loaded, context in tokens (prompt and answer must fit in it together), and allowed reasoning settings, then whether a question is running or waiting. Call it before the first ask_model, because the keys are specific to this machine.",
   }, () => guard(async () => {
     const models = await engine.models();
     if (!models.length) return "LM Studio has no language models downloaded.";
     return models.map((m) =>
-      `${m.key} | ${m.sizeGb.toFixed(1)} GB | context up to ${m.maxContext} | ${m.loadedContext ? `LOADED (context ${m.loadedContext})` : "not loaded"} | reasoning: ${m.reasoning.join("/") || "none"}${m.loadedContext ? describeHolds(engine.heldBy(m.key)) : ""}`,
+      `${m.key} | ${m.sizeGb.toFixed(1)} GB | ${m.loadedContext ? `LOADED, context ${m.loadedContext}` : `not loaded, context ${m.loadContext} when loaded`} (model limit ${m.maxContext}) | ${m.reasoning.length ? `reasoning: ${m.reasoning.join("/")}` : "no reasoning setting, leave it out"}${m.vision ? " | vision model, but only text can be sent" : ""}${m.loadedContext ? describeHolds(engine.heldBy(m.key)) : ""}`,
     ).join("\n") + `\n\n${engine.status()}`;
   }));
 

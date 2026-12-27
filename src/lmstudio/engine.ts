@@ -35,7 +35,7 @@ export interface Job {
   /** Asked to be saved. `saved` is set once it is; if writing failed, the text is still here until the job is forgotten. */
   save?: boolean; saved?: Saved;
 }
-export interface Model { key: string; name: string; sizeGb: number; maxContext: number; loadedContext?: number; vision: boolean; reasoning: string[] }
+export interface Model { key: string; name: string; sizeGb: number; maxContext: number; /** What this server would load it with. */ loadContext: number; loadedContext?: number; vision: boolean; reasoning: string[] }
 
 interface RawModel {
   key: string; type: string; display_name?: string; size_bytes?: number; max_context_length?: number;
@@ -102,7 +102,7 @@ export class Engine {
 
   async models(): Promise<Model[]> {
     return (await this.raw()).map((m) => ({
-      key: m.key, name: m.display_name ?? m.key, sizeGb: (m.size_bytes ?? 0) / GB, maxContext: m.max_context_length ?? 0,
+      key: m.key, name: m.display_name ?? m.key, sizeGb: (m.size_bytes ?? 0) / GB, maxContext: m.max_context_length ?? 0, loadContext: this.contextFor(m),
       loadedContext: m.loaded_instances?.[0]?.config?.context_length, vision: m.capabilities?.vision ?? false,
       reasoning: m.capabilities?.reasoning?.allowed_options ?? [],
     }));
@@ -168,12 +168,14 @@ export class Engine {
     return j;
   }
 
+  private contextFor(m: RawModel) { return Math.min(this.o.contextLength, m.max_context_length ?? this.o.contextLength); }
+
   /** What the queue is doing. No ids or prompts: the questions may be another app's. */
   status(): string {
     const open = [...this.jobs.values()].filter((j) => !ended(j)), now = open.find((j) => j.status !== "queued");
     const waiting = open.length - (now ? 1 : 0);
     const state = now ? `${now.status === "loading" ? "Loading" : "Answering with"} ${now.ask.model}, ${Math.round((Date.now() - now.startedAt!) / 1000)} s so far` : "No question is running";
-    return `${state}; ${waiting} waiting. A model is loaded only if all loaded ones then stay within ${this.o.maxLoadedGb} GB.`;
+    return `${state}; ${waiting} waiting. Asking a model loads it, up to ${this.o.maxLoadedGb} GB in all. Models loaded that way are swapped out for the next one without unload_model; those the user loaded or a program holds are not.`;
   }
 
   /** How many questions are ahead of this one. */
@@ -290,7 +292,7 @@ export class Engine {
     }
     await this.unloadOwn(models);
     signal.throwIfAborted();
-    const context_length = Math.min(this.o.contextLength, target.max_context_length ?? this.o.contextLength);
+    const context_length = this.contextFor(target);
     // Not cancelled by a stop: LM Studio would finish loading anyway, and the model must be remembered to be unloaded.
     const r = (await (await this.api("models/load", { model: key, context_length }, AbortSignal.timeout(5 * 60_000))).json()) as { instance_id: string };
     this.own.add(r.instance_id);

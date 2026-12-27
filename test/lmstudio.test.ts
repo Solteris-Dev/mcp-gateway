@@ -27,7 +27,7 @@ beforeEach(async () => {
     let b = ""; for await (const c of req) b += c;
     const path = req.url!.replace("/api/v1/", ""), body = b ? JSON.parse(b) : {};
     const json = (o: object, code = 200) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(o));
-    if (path === "models") return json({ models: [...Object.entries(SIZES).map(([key, size_bytes]) => ({ key, type: "llm", size_bytes, max_context_length: 8192, loaded_instances: [...fake.loaded].filter(([, k]) => k === key).map(([id]) => ({ id, config: { context_length: 8192 } })), capabilities: { reasoning: { allowed_options: ["off", "on"] } } })), { key: "embedder", type: "embedding" }] });
+    if (path === "models") return json({ models: [...Object.entries(SIZES).map(([key, size_bytes]) => ({ key, type: "llm", size_bytes, max_context_length: 8192, loaded_instances: [...fake.loaded].filter(([, k]) => k === key).map(([id]) => ({ id, config: { context_length: 8192 } })), capabilities: { reasoning: { allowed_options: ["off", "on"] } } })), { key: "eyes", type: "llm", size_bytes: 1e9, max_context_length: 99_999, capabilities: { vision: true } }, { key: "embedder", type: "embedding" }] });
     fake.calls.push({ path, body });
     if (path === "models/load") { fake.loaded.set(`i-${body.model}`, body.model); return json({ instance_id: `i-${body.model}` }); }
     if (path === "models/unload") await fake.unloading?.();
@@ -56,7 +56,8 @@ const chats = () => fake.calls.filter((c) => c.path === "chat").map((c) => c.bod
 test("lists language models only, and answers a question", async () => {
   assert.deepEqual((await client.listTools()).tools.map((t) => t.name), ["list_models", "ask_model", "get_answer", "stop_answer", "unload_model"]);
   const l = await call("list_models");
-  assert.match(l.text, /^small \| 2\.0 GB .*not loaded.*off\/on/m); assert.ok(!l.text.includes("embedder"));
+  assert.match(l.text, /^small \| 2\.0 GB \| not loaded, context 8192 when loaded \(model limit 8192\) \| reasoning: off\/on$/m); assert.ok(!l.text.includes("embedder"));
+  assert.match(l.text, /^eyes \| .*context 16384 when loaded \(model limit 99999\) \| no reasoning setting, leave it out \| vision model, but only text can be sent$/m);
   const r = await call("ask_model", { model: "small", prompt: "hi", reasoning: "off" });
   assert.match(r.text, /^héllo\n/);
   assert.equal(chats()[0].integrations, undefined);
@@ -390,7 +391,7 @@ test("a saved answer goes to a file, and its text comes back only when asked for
 });
 
 test("list_models says what the queue is doing, without naming anyone's question", async () => {
-  assert.match((await call("list_models")).text, /\n\nNo question is running; 0 waiting\. .* 26 GB\.$/);
+  assert.match((await call("list_models")).text, /\n\nNo question is running; 0 waiting\. .* 26 GB in all\./);
   fake.hold = true;
   const a = idIn((await call("ask_model", { model: "small", prompt: "PRIVATE" })).text), b = idIn((await call("ask_model", { model: "big", prompt: "PRIVATE" })).text);
   const l = (await call("list_models")).text;
