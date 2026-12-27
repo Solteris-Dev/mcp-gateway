@@ -388,3 +388,13 @@ test("a saved answer goes to a file, and its text comes back only when asked for
     assert.match((await call("get_answer", { answer_id: idIn(lost.text), read: true })).text, /SECRET end/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("list_models says what the queue is doing, without naming anyone's question", async () => {
+  assert.match((await call("list_models")).text, /\n\nNo question is running; 0 waiting\. .* 26 GB\.$/);
+  fake.hold = true;
+  const a = idIn((await call("ask_model", { model: "small", prompt: "PRIVATE" })).text), b = idIn((await call("ask_model", { model: "big", prompt: "PRIVATE" })).text);
+  const l = (await call("list_models")).text;
+  assert.match(l, /\n\nAnswering with small, \d+ s so far; 1 waiting\./);
+  for (const x of [a, b, "PRIVATE"]) assert.ok(!l.includes(x));
+  for (const t of (await client.listTools()).tools) assert.equal(t.annotations?.destructiveHint, false, t.name);
+});

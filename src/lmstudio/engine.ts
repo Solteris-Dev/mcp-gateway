@@ -168,6 +168,14 @@ export class Engine {
     return j;
   }
 
+  /** What the queue is doing. No ids or prompts: the questions may be another app's. */
+  status(): string {
+    const open = [...this.jobs.values()].filter((j) => !ended(j)), now = open.find((j) => j.status !== "queued");
+    const waiting = open.length - (now ? 1 : 0);
+    const state = now ? `${now.status === "loading" ? "Loading" : "Answering with"} ${now.ask.model}, ${Math.round((Date.now() - now.startedAt!) / 1000)} s so far` : "No question is running";
+    return `${state}; ${waiting} waiting. A model is loaded only if all loaded ones then stay within ${this.o.maxLoadedGb} GB.`;
+  }
+
   /** How many questions are ahead of this one. */
   ahead(job: Job): number {
     let n = 0;

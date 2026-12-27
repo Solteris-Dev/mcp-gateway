@@ -46,11 +46,15 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
     instructions: "Runs questions on the user's own GPU through LM Studio. The local models see only the prompt you send: no files, tools, or this conversation. They are smaller than you, so check what they return.",
   });
   s.registerTool("list_models", {
-    title: "List local models", annotations: { readOnlyHint: true, openWorldHint: false },
-    description: "List the models in the user's LM Studio: size, context, whether loaded, and allowed reasoning settings. Call it before the first ask_model, because the keys are specific to this machine.",
-  }, () => guard(async () => (await engine.models()).map((m) =>
-    `${m.key} | ${m.sizeGb.toFixed(1)} GB | context up to ${m.maxContext} | ${m.loadedContext ? `LOADED (context ${m.loadedContext})` : "not loaded"} | reasoning: ${m.reasoning.join("/") || "none"}${m.loadedContext ? describeHolds(engine.heldBy(m.key)) : ""}`,
-  ).join("\n") || "LM Studio has no language models downloaded."));
+    title: "List local models", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    description: "List the models in the user's LM Studio: size, context, whether loaded, and allowed reasoning settings, then whether a question is running or waiting. Call it before the first ask_model, because the keys are specific to this machine.",
+  }, () => guard(async () => {
+    const models = await engine.models();
+    if (!models.length) return "LM Studio has no language models downloaded.";
+    return models.map((m) =>
+      `${m.key} | ${m.sizeGb.toFixed(1)} GB | context up to ${m.maxContext} | ${m.loadedContext ? `LOADED (context ${m.loadedContext})` : "not loaded"} | reasoning: ${m.reasoning.join("/") || "none"}${m.loadedContext ? describeHolds(engine.heldBy(m.key)) : ""}`,
+    ).join("\n") + `\n\n${engine.status()}`;
+  }));
 
   s.registerTool("ask_model", {
     title: "Ask a local model", annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -72,7 +76,7 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
   }));
 
   s.registerTool("get_answer", {
-    title: "Get a local model's answer", annotations: { readOnlyHint: true, openWorldHint: false },
+    title: "Get a local model's answer", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     description: `Wait up to about ${Math.round(waitMs / 1000)} s for an answer that ask_model did not return in time. Call again while it says not finished.${canSave ? " Saved answers can be fetched at any later time." : ""}`,
     inputSchema: { answer_id: z.string().max(64), ...(canSave ? READ : ({} as typeof READ)) },
   }, (a) => guard(async () => {
