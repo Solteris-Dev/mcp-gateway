@@ -56,6 +56,7 @@ Needs LM Studio 0.4.0 or newer with its local server on. Five tools: `list_model
 - **Slow answers are fine.** After 45 seconds `ask_model` returns an id, and `get_answer` picks the answer up later, even from a new connection.
 - **It shares the GPU politely.** One question at a time. It never unloads a model you loaded on its own initiative, swaps only its own, and unloads those after 10 idle minutes.
 - **Freeing the GPU is one request away.** Any connected app may call `unload_model` on any model, yours included. Hide it with the gateway's `tools.deny` if you would rather not.
+- **Long answers can go to a file instead (off by default).** Set `LMSTUDIO_SAVE_DIR` to a folder, and `ask_model` gains `save`: the answer is written there, and the asking app gets only the file's name, size and first words. It can fetch the text later, in parts, with `get_answer` and `read`. The server names the files, and an app can read back only answers whose id it has. Files stay until you delete them.
 - **It stays in its lane.** The models get only the prompt: no files and none of the MCP servers set up in LM Studio.
 
 ### Asking not to be interrupted
@@ -88,7 +89,7 @@ This works only on this computer; the gateway doesn't pass it on.
 
 Answers live in memory for 2 hours and are lost on restart. LM Studio itself also keeps the conversation, so follow-ups work.
 
-Settings, from the environment: `PORT` (8096), `LMSTUDIO_URL`, `LMSTUDIO_API_KEY` (if LM Studio requires a token), `LMSTUDIO_MAX_GB` (26: total model file size it may load up to), `LMSTUDIO_CONTEXT` (16384), `LMSTUDIO_IDLE_MINUTES` (10).
+Settings, from the environment: `PORT` (8096), `LMSTUDIO_URL`, `LMSTUDIO_API_KEY` (if LM Studio requires a token), `LMSTUDIO_MAX_GB` (26: total model file size it may load up to), `LMSTUDIO_CONTEXT` (16384), `LMSTUDIO_IDLE_MINUTES` (10), `LMSTUDIO_SAVE_DIR` (unset: no saving; under systemd the folder also needs a `ReadWritePaths` line, see the unit file).
 
 ---
 

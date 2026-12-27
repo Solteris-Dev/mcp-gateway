@@ -6,6 +6,9 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Engine } from "../src/lmstudio/engine.js";
 import { startLmStudio } from "../src/lmstudio/server.js";
 
@@ -343,4 +346,45 @@ test("a stopped question never needs to retain the original prompt for retrieval
   mcp.engine.stop(job.id);
   assert.equal(mcp.engine.get(job.id).ask.prompt, "");
   assert.equal(question.prompt, "hi");
+});
+
+test("a saved answer goes to a file, and its text comes back only when asked for", async () => {
+  const props = async (n: string) => Object.keys((await client.listTools()).tools.find((t) => t.name === n)!.inputSchema.properties!);
+  assert.ok(!(await props("ask_model")).includes("save"), "not offered unless a folder is set");
+  assert.deepEqual(await props("get_answer"), ["answer_id"]);
+  const dir = mkdtempSync(join(tmpdir(), "lm-saved-")), url = `http://127.0.0.1:${(lm.address() as AddressInfo).port}`;
+  const restart = async () => {
+    await client.close(); await mcp.close();
+    mcp = await startLmStudio({ port: 0, url, waitMs: 300, saveDir: dir });
+    client = new Client({ name: "t", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcp.port}/mcp`)));
+  };
+  try {
+    await restart();
+    const long = "word ".repeat(20) + "x".repeat(19_899) + "\u{1F63A}" + "SECRET end";
+    fake.chat = (res) => { send(res, { type: "message.delta", content: long }); answer(res, ""); };
+    const r = await call("ask_model", { model: "small", prompt: "p", save: true });
+    assert.match(r.text, /^Saved on the user's computer: .*-small-[\w-]{16}\.md\n20011 characters/);
+    assert.ok(r.text.length < 700 && !r.text.includes("SECRET"));
+    const [name] = readdirSync(dir), id = idIn(r.text);
+    assert.equal(readFileSync(join(dir, name), "utf8"), long); assert.equal(statSync(join(dir, name)).mode & 0o077, 0);
+    assert.ok(!(await call("get_answer", { answer_id: id })).text.includes("SECRET"));
+    for (const again of [false, true]) { // the second time from disk alone
+      if (again) await restart();
+      const first = (await call("get_answer", { answer_id: id, read: true })).text, from = Number(/from (\d+)\./.exec(first)![1]);
+      const rest = (await call("get_answer", { answer_id: id, read: true, from })).text;
+      assert.equal(first.split("\n\n---\n")[0] + rest.split("\n\n---\n")[0], long);
+      assert.match((await call("get_answer", { answer_id: id, read: true, from: 99_999 })).text, /^Nothing there/);
+    }
+    writeFileSync(join(dir, "diary-notes.md"), "private");
+    for (const bad of ["notes", "../../etc/passwd", "", "diary-notes"]) assert.equal((await call("get_answer", { answer_id: bad, read: true })).isError, true, bad);
+    // Stopped half way: what there is gets saved. No folder any more: the text is not lost.
+    fake.hold = true;
+    const half = idIn((await call("ask_model", { model: "small", prompt: "p", save: true })).text);
+    assert.match((await call("stop_answer", { answer_id: half })).text, /^Stopped\.[\s\S]*Saved on the user's computer/);
+    fake.hold = false; rmSync(dir, { recursive: true });
+    const lost = await call("ask_model", { model: "small", prompt: "p", save: true });
+    assert.match(lost.text, /could not be written/);
+    assert.match((await call("get_answer", { answer_id: idIn(lost.text), read: true })).text, /SECRET end/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

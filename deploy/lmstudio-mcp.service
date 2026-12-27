@@ -7,6 +7,9 @@ WorkingDirectory=%h/workspace/mcp-gateway
 # Optional settings such as LMSTUDIO_API_KEY; keep the file mode 600.
 EnvironmentFile=-%h/.config/mcp-gateway/lmstudio.env
 Environment=NODE_ENV=production
+# To let apps save answers as files, create the folder and uncomment both lines.
+#Environment=LMSTUDIO_SAVE_DIR=%h/Documents/lmstudio-answers
+#ReadWritePaths=%h/Documents/lmstudio-answers
 ExecStart=/usr/bin/env node dist/src/lmstudio-cli.js
 Restart=on-failure
 RestartSec=3

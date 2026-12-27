@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { prepareDir, saveAnswer, type Saved } from "./saved.js";
 
 /**
  * Questions for the local models behind LM Studio's REST API (v1, LM Studio 0.4.0 or newer).
@@ -21,14 +22,18 @@ export interface EngineOptions {
   /** Forget finished answers after this long. */
   keepMs?: number;
   maxWaiting?: number;
+  /** Folder for answers a caller asks to have saved. Without it, saving is not offered at all. */
+  saveDir?: string;
   log?: (line: string) => void;
 }
 
-export interface Ask { model: string; prompt: string; system?: string; reasoning?: string; temperature?: number; maxOutputTokens?: number; continueFrom?: string }
+export interface Ask { model: string; prompt: string; system?: string; reasoning?: string; temperature?: number; maxOutputTokens?: number; continueFrom?: string; save?: boolean }
 export type Status = "queued" | "loading" | "running" | "done" | "failed" | "stopped";
 export interface Job {
   id: string; ask: Ask; status: Status; text: string; reasoningChars: number; createdAt: number; startedAt?: number; endedAt?: number;
   error?: string; responseId?: string; stats?: { total_output_tokens?: number; reasoning_output_tokens?: number; tokens_per_second?: number }; hitCap?: boolean;
+  /** Asked to be saved. `saved` is set once it is; if writing failed, the text is still here until the job is forgotten. */
+  save?: boolean; saved?: Saved;
 }
 export interface Model { key: string; name: string; sizeGb: number; maxContext: number; loadedContext?: number; vision: boolean; reasoning: string[] }
 
@@ -61,9 +66,11 @@ export class Engine {
   private worker?: Promise<void>;
   private expiry = new Map<string, NodeJS.Timeout>();
   private idleTimer?: NodeJS.Timeout;
-  private o: Required<Omit<EngineOptions, "apiKey">> & { apiKey?: string };
+  private o: Required<Omit<EngineOptions, "apiKey" | "saveDir">> & { apiKey?: string };
+  readonly saveDir?: string;
 
   constructor(opts: EngineOptions = {}) {
+    if (opts.saveDir) this.saveDir = prepareDir(opts.saveDir);
     this.o = {
       maxLoadedGb: 26, contextLength: 16_384, idleMs: 10 * 60_000, maxRunMs: 30 * 60_000,
       keepMs: 2 * 3_600_000, maxWaiting: 8, log: () => {}, ...opts, url: (opts.url ?? "http://127.0.0.1:1234").replace(/\/+$/, ""),
@@ -147,7 +154,7 @@ export class Engine {
     finally { this.checking--; }
     this.shutdown.signal.throwIfAborted();
     if (!known.some((m) => m.key === ask.model)) throw new AskError(`No model '${ask.model}' here. Use one of: ${known.map((m) => m.key).join(", ")}`);
-    const job: Job = { id: randomBytes(12).toString("base64url"), ask, status: "queued", text: "", reasoningChars: 0, createdAt: Date.now() };
+    const job: Job = { id: randomBytes(12).toString("base64url"), ask, save: Boolean(ask.save && this.saveDir), status: "queued", text: "", reasoningChars: 0, createdAt: Date.now() };
     const ac = new AbortController();
     this.jobs.set(job.id, job);
     this.aborts.set(job.id, { ac, previous });
@@ -196,6 +203,10 @@ export class Engine {
   private end(job: Job, status: Status, error?: string) {
     if (ended(job)) return;
     job.status = status; job.error = error; job.endedAt = Date.now();
+    if (job.save && job.text) {
+      try { job.saved = saveAnswer(this.saveDir!, job.id, job.ask.model, job.text); }
+      catch (e) { this.o.log(`lmstudio: could not save an answer: ${(e as Error).message}`); }
+    }
     for (const w of [...(this.waiters.get(job.id) ?? [])]) w();
     this.waiters.delete(job.id);
     this.aborts.delete(job.id);

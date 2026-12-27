@@ -5,6 +5,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { AskError, describeHolds, Engine, type EngineOptions, type Job } from "./engine.js";
+import { findSaved, readPart, receipt } from "./saved.js";
 
 const line = (max: number) => z.string().min(1).max(max).transform((s) => s.replace(/[\p{Cc}\s]+/gu, " ").trim());
 const HOLD = z.object({ who: line(60), why: line(160), model: z.string().max(200).optional(), firm: z.boolean().optional() }).strict();
@@ -15,7 +16,10 @@ const guard = async (f: () => Promise<string>) => {
 };
 
 /** What the asking model reads. The answer comes first; bookkeeping is one line at the end. */
-export function report(job: Job, ahead: number): string {
+export function report(job: Job, ahead: number, read = false, from = 0): string {
+  // Copies: what a caller sees in place of the text, or one part of it.
+  if (job.saved) job = { ...job, saved: undefined, save: false, text: read ? readPart(job.saved, from) : receipt(job.saved) };
+  else if (job.save && job.endedAt && job.text && !read) job = { ...job, text: `The file could not be written, so there is none. The text (${job.text.length} characters) is kept here for 2 hours: call get_answer with read true. Tell the user.` };
   const secs = Math.round(((job.endedAt ?? Date.now()) - (job.startedAt ?? job.createdAt)) / 1000);
   if (job.status === "done") {
     const cap = !job.hitCap ? "" : job.text
@@ -30,7 +34,14 @@ export function report(job: Job, ahead: number): string {
   return `Not finished yet (${state}, ${secs} s). Call get_answer with answer_id "${job.id}" to wait for it.`;
 }
 
+const SAVE = { save: z.boolean().optional().describe("Write the answer to a file on the user's computer and return only its name, size and first words, so the text does not fill this conversation. Use it when the user wants a file, or for a long answer you do not need to read") };
+const READ = {
+  read: z.boolean().optional().describe("For a saved answer: return its text. Without this you get only the file's name and size"),
+  from: z.number().int().min(0).optional().describe("With read: the character to start at. Long texts come in parts, and each part says where the next one starts"),
+};
+
 function buildServer(engine: Engine, waitMs: number): McpServer {
+  const canSave = engine.saveDir !== undefined;
   const s = new McpServer({ name: "lmstudio", version: "0.1.0" }, {
     instructions: "Runs questions on the user's own GPU through LM Studio. The local models see only the prompt you send: no files, tools, or this conversation. They are smaller than you, so check what they return.",
   });
@@ -52,18 +63,29 @@ function buildServer(engine: Engine, waitMs: number): McpServer {
       temperature: z.number().min(0).max(2).optional(),
       max_output_tokens: z.number().int().min(1).max(100_000).optional().describe("Includes reasoning, so leave room for it"),
       continue_from: z.string().max(64).optional().describe("An earlier answer_id, to follow up with the same model in the same conversation"),
+      ...(canSave ? SAVE : ({} as typeof SAVE)),
     },
   }, (a) => guard(async () => {
-    const job = await engine.ask({ model: a.model, prompt: a.prompt, system: a.system, reasoning: a.reasoning, temperature: a.temperature, maxOutputTokens: a.max_output_tokens, continueFrom: a.continue_from });
+    const job = await engine.ask({ model: a.model, prompt: a.prompt, system: a.system, reasoning: a.reasoning, temperature: a.temperature, maxOutputTokens: a.max_output_tokens, continueFrom: a.continue_from, save: a.save });
     await engine.wait(job, waitMs);
     return report(job, engine.ahead(job));
   }));
 
   s.registerTool("get_answer", {
     title: "Get a local model's answer", annotations: { readOnlyHint: true, openWorldHint: false },
-    description: `Wait up to about ${Math.round(waitMs / 1000)} s for an answer that ask_model did not return in time. Call again while it says not finished.`,
-    inputSchema: { answer_id: z.string().max(64) },
-  }, (a) => guard(async () => { const job = engine.get(a.answer_id); await engine.wait(job, waitMs); return report(job, engine.ahead(job)); }));
+    description: `Wait up to about ${Math.round(waitMs / 1000)} s for an answer that ask_model did not return in time. Call again while it says not finished.${canSave ? " Saved answers can be fetched at any later time." : ""}`,
+    inputSchema: { answer_id: z.string().max(64), ...(canSave ? READ : ({} as typeof READ)) },
+  }, (a) => guard(async () => {
+    let job: Job;
+    try { job = engine.get(a.answer_id); }
+    catch (e) { // forgotten by now, but perhaps still on disk
+      const saved = engine.saveDir && findSaved(engine.saveDir, a.answer_id);
+      if (!saved) throw e;
+      return a.read ? readPart(saved, a.from ?? 0) : receipt(saved);
+    }
+    await engine.wait(job, waitMs);
+    return report(job, engine.ahead(job), a.read, a.from);
+  }));
 
   s.registerTool("stop_answer", {
     title: "Stop a local model", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
