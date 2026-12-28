@@ -48,6 +48,18 @@ export function buildApp(cfg: Config, opts: { fetchImpl?: typeof fetch; watch?: 
   const issuer = new URL(cfg.publicUrl);
   const apps = new Set(cfg.allowedRedirectUris.map((u) => new URL(u).origin)); // their servers may name themselves on MCP calls
   const traffic = minuteLimit(600), forms = minuteLimit(60);
+  // Why an app could not connect: requests it makes before it has a token, and those refused, would otherwise leave no
+  // trace. Not in the audit log, which is for what was let in or turned away at sign-in; capped, as strangers can cause these.
+  const noted = minuteLimit(60), log = opts.log ?? ((l: string) => console.log(l));
+  app.use((req, res, next) => {
+    const path = req.path;
+    res.once("finish", () => {
+      const setup = path.startsWith("/.well-known/"), known = registry.get(/^\/([a-z0-9-]+)\/mcp$/.exec(path)?.[1] ?? "");
+      if (!(setup || ((known || /^\/(register|authorize|token)$/.test(path)) && res.statusCode >= 400)) || noted("all")) return;
+      log(`setup: ${JSON.stringify({ http: req.method, path: clip(path), status: res.statusCode, origin: clip(req.headers.origin), agent: clip(req.headers["user-agent"]) })}`);
+    });
+    next();
+  });
   app.use((req, res, next) => {
     const form = /^\/(approve|credentials|google\/callback)\/?$/i.test(req.path);
     const { host, origin } = req.headers;

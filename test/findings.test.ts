@@ -214,3 +214,17 @@ test("11: only whole loopback or tailnet addresses, and names in the owner's own
   const m = JSON.stringify({ url: "http://nas.home.ts.net:1/mcp" });
   assert.throws(() => parseManifest("a.json", m), /loopback or tailnet/); assert.doesNotThrow(() => parseManifest("a.json", m, "home.ts.net"));
 });
+
+test("a failed attempt to connect leaves a trace, without its query, and strangers cannot fill the log", async () => {
+  const lines: string[] = [], setup = () => lines.filter((l) => l.startsWith("setup: ")).map((l) => JSON.parse(l.slice(7)));
+  const own = buildApp({ ...parseConfig(raw({ files: { url } }, "trace")), upstreamsDir: join(dir, "none.d") }, { log: (l) => lines.push(l) }), web = http.createServer(own.app); await listen(web);
+  try {
+  await req("/files/mcp?code=hush", { ip: "198.51.100.40", method: "POST", headers: { origin: "https://app.example", "user-agent": "some-app" } }, web);
+  await req("/nothing-here/mcp", { ip: "198.51.100.40" }, web);
+  const got = setup();
+  assert.equal(got.length, 1);
+  assert.deepEqual([got[0].path, got[0].status, got[0].origin, got[0].agent], ["/files/mcp", 403, "https://app.example", "some-app"]);
+  for (let i = 0; i < 80; i++) await req("/files/mcp", { ip: `198.51.100.${i + 50}` }, web);
+  assert.equal(setup().length, 60);
+  } finally { web.closeAllConnections(); web.close(); own.store.close(); }
+});
